@@ -54,6 +54,7 @@ import { useLedgerStore } from './stores/ledger'
 
 const brandMarkUrl = `${import.meta.env.BASE_URL}brand-mark.webp?v=2`
 const store = useLedgerStore()
+const authReady = ref(false)
 const importWizard = ref<{ importGeneratedFile: (file: File, automatic: boolean) => boolean } | null>(null)
 const pdfImportError = ref('')
 function acceptPdfXlsx(file: File, automatic: boolean) {
@@ -237,6 +238,8 @@ watch(page, () => {
 onMounted(() => {
   document.documentElement.dataset.theme = store.ledger.settings.theme
   void store.restoreCloudSession()
+    .catch((error) => { store.error = error instanceof Error ? error.message : '恢复登录状态失败' })
+    .finally(() => { authReady.value = true })
 })
 watch(
   () => store.ledger.settings.theme,
@@ -513,7 +516,24 @@ function openDrillTransaction(tx: Transaction) {
 </script>
 
 <template>
-  <div class="app-shell">
+  <div v-if="store.mode === 'guest'" class="entry-shell">
+    <div class="entry-card">
+      <div class="entry-brand">
+        <img :src="brandMarkUrl" alt="财务分析中心" width="58" height="58" />
+        <div><h1>个人财务分析中心</h1><p>登录后打开你的 Firebase 云账本</p></div>
+      </div>
+      <p v-if="!authReady" class="entry-loading" role="status">正在恢复登录状态…</p>
+      <template v-else>
+        <CloudPanel />
+        <div class="entry-modes">
+          <span>也可以主动选择独立账本：</span>
+          <button class="ghost" type="button" @click="store.switchMode('local')">使用本地账本</button>
+          <button class="ghost" type="button" @click="store.switchMode('demo')">查看虚构演示</button>
+        </div>
+      </template>
+    </div>
+  </div>
+  <div v-else class="app-shell">
     <aside class="sidebar" :class="{ collapsed: navCollapsed, mobile: mobileNav }">
       <div class="brand">
         <img

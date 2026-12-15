@@ -14,7 +14,7 @@ import {
   type Transaction,
 } from '../domain/types'
 import type { ImportPreview } from '../domain/import'
-import { demoLedger } from '../fixtures/demo'
+import { demoLedger, emptyLedger } from '../fixtures/demo'
 import { loadLocal, saveLocal } from '../repositories/local'
 import type { Unsubscribe } from 'firebase/firestore'
 import type { Batch } from '../domain/types'
@@ -24,12 +24,12 @@ import { parseBusinessDate } from '../domain/dates'
 import { transactionFingerprint } from '../domain/import'
 
 export const useLedgerStore = defineStore('ledger', () => {
-  const mode = ref<'demo' | 'local' | 'cloud'>('demo')
+  const mode = ref<'guest' | 'demo' | 'local' | 'cloud'>(import.meta.env.PROD ? 'guest' : 'demo')
   const cloudUid = ref('')
   const cloudStatus = ref('未登录'),
     cloudLastSync = ref('')
   let cloudStop: Unsubscribe | null = null
-  const ledger = ref<Ledger>(demoLedger())
+  const ledger = ref<Ledger>(import.meta.env.PROD ? emptyLedger() : demoLedger())
   const busy = ref(false)
   const error = ref('')
   const today = localToday()
@@ -44,7 +44,7 @@ export const useLedgerStore = defineStore('ledger', () => {
     search: '',
   })
   const analytics = computed(() => aggregate(ledger.value, filter.value))
-  async function switchMode(next: 'demo' | 'local') {
+  async function switchMode(next: 'guest' | 'demo' | 'local') {
     busy.value = true
     error.value = ''
     try {
@@ -53,7 +53,7 @@ export const useLedgerStore = defineStore('ledger', () => {
       cloudUid.value = ''
       cloudStatus.value = '未登录'
       if (next === 'local') ledger.value = await loadLocal()
-      else ledger.value = demoLedger()
+      else ledger.value = next === 'demo' ? demoLedger() : emptyLedger()
       mode.value = next
       filter.value.accountIds = []
       filter.value.currency = ledger.value.settings.currency

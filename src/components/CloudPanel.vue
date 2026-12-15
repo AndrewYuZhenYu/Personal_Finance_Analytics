@@ -69,7 +69,7 @@ async function disconnect() {
   await logoutCloud()
   uid.value = ''
   status.value = '未登录'
-  await store.switchMode('local')
+  await store.switchMode(import.meta.env.PROD ? 'guest' : 'local')
 }
 </script>
 <template>
