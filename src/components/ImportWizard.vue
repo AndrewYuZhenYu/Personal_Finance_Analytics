@@ -234,8 +234,11 @@ async function commit() {
   }
   loading.value = true
   message.value = ''
+  progress.value = store.mode === 'cloud' ? '正在准备云端导入…' : ''
   try {
-    const count = await store.commitImport(preview.value)
+    const count = await store.commitImport(preview.value, (completed, total) => {
+      progress.value = `云端入库 ${completed}/${total}`
+    })
     message.value = `成功导入 ${count} 笔；重复 ${counts.value.duplicate} 笔；疑似 ${counts.value.suspected} 笔。`
     step.value = 3
   } catch (e) {
@@ -434,6 +437,7 @@ async function commit() {
             {{ loading ? '正在提交…' : '确认导入所选记录' }}
           </button>
         </div>
+        <p v-if="loading && store.mode === 'cloud'" class="muted" role="status">{{ progress }}</p>
       </div>
       <div v-if="step === 3" class="result-card">
         <div class="result-icon">✓</div>

@@ -223,7 +223,12 @@ export function watchCloud(
   )
   return () => subscriptions.forEach((x) => x())
 }
-export async function commitCloudImport(uid: string, preview: ImportPreview, context: Ledger): Promise<number> {
+export async function commitCloudImport(
+  uid: string,
+  preview: ImportPreview,
+  context: Ledger,
+  onProgress?: (completed: number, total: number) => void,
+): Promise<number> {
   if (!navigator.onLine) throw new Error('正式云导入需要在线连接')
   const { db } = initFirebase()
   const rows = preview.rows.filter((r) => r.tx && r.decision === 'keep')
@@ -286,15 +291,21 @@ export async function commitCloudImport(uid: string, preview: ImportPreview, con
     context.rules,
   ).slice(context.transactions.length)
   const appearances = new Map<string, number>()
+  const occurrences = rows.map((row) => {
+    const fingerprint = row.tx!.fingerprint
+    const occurrence = (appearances.get(fingerprint) ?? 0) + 1
+    appearances.set(fingerprint, occurrence)
+    return occurrence
+  })
   let added = 0,
-    total = 0
-  for (const [rowIndex, row] of rows.entries()) {
+    total = 0,
+    lastCheckpoint = 0
+  async function commitRow(rowIndex: number): Promise<'created' | 'existing' | 'duplicate'> {
+    const row = rows[rowIndex]
     const tx = row.tx!
-    const occurrence = (appearances.get(tx.fingerprint) ?? 0) + 1
-    appearances.set(tx.fingerprint, occurrence)
     const strong = Boolean(tx.reference || (tx.transactionTime && tx.balance))
     const key = strong
-      ? await sha256(new TextEncoder().encode(`${tx.fingerprint}:${occurrence}`).buffer)
+      ? await sha256(new TextEncoder().encode(`${tx.fingerprint}:${occurrences[rowIndex]}`).buffer)
       : null
     const identityRef = key ? doc(db, 'users', uid, 'fingerprints', key) : null
     const deterministicId = await sha256(
@@ -304,7 +315,7 @@ export async function commitCloudImport(uid: string, preview: ImportPreview, con
     const txRef = doc(db, 'users', uid, 'transactions', deterministicId)
     const safe = cleanTx({ ...tx, txId: deterministicId, batchIds: [batchId] })
     const annotation = { ...predictions[rowIndex], txId: deterministicId }
-    const created = await runTransaction(db, async (transaction) => {
+    return runTransaction(db, async (transaction) => {
       const prior = identityRef ? await transaction.get(identityRef) : null
       const existing = await transaction.get(txRef)
       if (existing.exists()) {
@@ -341,9 +352,24 @@ export async function commitCloudImport(uid: string, preview: ImportPreview, con
         })
       return 'created'
     })
-    if (created === 'created') added++
-    if (created !== 'duplicate') total++
-    if (total % 100 === 0) await setDoc(batchRef, { count: total }, { merge: true })
+  }
+  // Keep identity checks atomic while avoiding one network round trip per row in series.
+  for (let start = 0; start < rows.length; start += 8) {
+    const results = await Promise.allSettled(
+      rows.slice(start, start + 8).map((_, offset) => commitRow(start + offset)),
+    )
+    const failed = results.find((result): result is PromiseRejectedResult => result.status === 'rejected')
+    if (failed) throw failed.reason
+    for (const result of results) {
+      if (result.status !== 'fulfilled') continue
+      if (result.value === 'created') added++
+      if (result.value !== 'duplicate') total++
+    }
+    onProgress?.(Math.min(start + 8, rows.length), rows.length)
+    if (total - lastCheckpoint >= 100) {
+      await setDoc(batchRef, { count: total }, { merge: true })
+      lastCheckpoint = total
+    }
   }
   await setDoc(batchRef, { status: 'complete', count: total }, { merge: true })
   return added

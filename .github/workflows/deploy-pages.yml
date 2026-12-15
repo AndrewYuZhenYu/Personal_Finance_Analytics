@@ -53,6 +53,8 @@ jobs:
         uses: actions/upload-pages-artifact@v4
         with:
           path: dist
+      - name: Wait for Pages artifact to become visible
+        run: sleep 60
       - name: Deploy site
         id: deployment
         uses: actions/deploy-pages@v4

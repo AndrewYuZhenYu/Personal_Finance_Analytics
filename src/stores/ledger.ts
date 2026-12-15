@@ -115,15 +115,30 @@ export const useLedgerStore = defineStore('ledger', () => {
       await saveCloudMetadata(cloudUid.value, ledger.value)
     }
   }
-  async function commitImport(preview: ImportPreview) {
+  async function commitImport(preview: ImportPreview, onProgress?: (completed: number, total: number) => void) {
     if (mode.value === 'demo') throw new Error('演示模式不接收真实流水，请切换本地账本')
     if (ledger.value.batches.some((b) => b.fileHash === preview.fileHash && b.status === 'complete'))
       throw new Error('相同字节文件已经成功导入')
     if (mode.value === 'cloud') {
       if (!cloudUid.value) throw new Error('尚未登录云账本')
       const { commitCloudImport } = await import('../repositories/cloud')
-      const count = await commitCloudImport(cloudUid.value, preview, ledger.value)
-      return count
+      const uid = cloudUid.value
+      const previousFilter = { ...filter.value, accountIds: [...filter.value.accountIds] }
+      cloudStop?.()
+      cloudStop = null
+      cloudStatus.value = '正在导入'
+      try {
+        const count = await commitCloudImport(uid, preview, ledger.value, (completed, total) => {
+          cloudStatus.value = `正在导入 ${completed}/${total}`
+          onProgress?.(completed, total)
+        })
+        return count
+      } finally {
+        if (mode.value === 'cloud' && cloudUid.value === uid) {
+          await enterCloud(uid, ledger.value)
+          filter.value = previousFilter
+        }
+      }
     }
     const selected = preview.rows.filter((r) => r.tx && r.decision === 'keep')
     if (!selected.length) throw new Error('没有可导入的交易')
