@@ -1,0 +1,14 @@
+node_modules/
+dist/
+playwright-report/
+test-results/
+coverage/
+.env.local
+.env.*.local
+*.log
+*.xlsx
+*.xls
+*.pdf
+*backup*.json
+!package.json
+!firestore.indexes.json

@@ -1,0 +1,923 @@
+import type { EChartsOption } from 'echarts'
+import Decimal from 'decimal.js'
+import type { Analytics, Bucket } from '../domain/analytics'
+import { categoryLabel } from '../domain/analytics'
+import { datesBetween, monthKey } from '../domain/dates'
+import { moneyDecimal } from '../domain/money'
+import type { DateFilter, Ledger, Transaction } from '../domain/types'
+
+export type ChartRow = { label: string; value: number; extra?: string; color?: string }
+export type ChartView = { option: EChartsOption | null; rows: ChartRow[]; reason?: string }
+const n = (d: Decimal) => d.toNumber()
+const palette = [
+  '#3867e8',
+  '#e83e7c',
+  '#00aeb8',
+  '#8950e8',
+  '#ef6548',
+  '#20a565',
+  '#c03dd2',
+  '#2362a8',
+  '#e54454',
+  '#00a18c',
+  '#a04be1',
+  '#f06f8b',
+]
+const present = (b: Bucket, d: Decimal) => (b.covered || b.count ? n(d) : null)
+function view(option: EChartsOption | null, rows: ChartRow[], reason = '当前筛选下无可用记录'): ChartView {
+  return rows.length ? { option, rows } : { option: null, rows: [], reason }
+}
+function axis(
+  labels: string[],
+  series: {
+    name: string
+    data: (number | null)[]
+    type?: 'line' | 'bar'
+    stack?: string
+    area?: boolean
+    step?: 'end'
+    color?: string
+  }[],
+  horizontal = false,
+  percent = false,
+): EChartsOption {
+  const positive = '#c94b50',
+    negative = '#269267'
+  const category = {
+    type: 'category' as const,
+    data: labels,
+    axisLabel: { color: '#708198', hideOverlap: true },
+    axisLine: { lineStyle: { color: '#d7e1eb' } },
+  }
+  const value = {
+    type: 'value' as const,
+    axisLabel: {
+      color: '#708198',
+      formatter: (v: number) =>
+        percent ? `${v}%` : Math.abs(v) >= 10000 ? `${(v / 10000).toFixed(0)}万` : `${v}`,
+    },
+    splitLine: { lineStyle: { color: '#e8eef4' } },
+  }
+  return {
+    color: palette,
+    tooltip: {
+      trigger: 'axis',
+      valueFormatter: (v: unknown) =>
+        typeof v === 'number'
+          ? percent
+            ? `${v.toFixed(1)}%`
+            : v.toLocaleString('zh-CN', { maximumFractionDigits: 2 })
+          : '覆盖未知',
+    },
+    legend: { top: 2, textStyle: { color: '#62738a' } },
+    grid: {
+      left: horizontal ? 115 : 54,
+      right: 24,
+      top: 42,
+      bottom: labels.length > 10 && !horizontal ? 65 : 34,
+      containLabel: false,
+    },
+    xAxis: horizontal ? value : category,
+    yAxis: horizontal ? { ...category, inverse: true } : value,
+    series: series.map((s) => ({
+      color:
+        s.color ??
+        (/收入|流入/.test(s.name) ? positive : /消费|支出|流出/.test(s.name) ? negative : undefined),
+      name: s.name,
+      type: s.type ?? 'bar',
+      data: s.data,
+      stack: s.stack,
+      areaStyle: s.area ? { opacity: 0.12 } : undefined,
+      smooth: false,
+      step: s.step,
+      showSymbol: labels.length < 16,
+      barMaxWidth: 28,
+      lineStyle: { width: 2 },
+      itemStyle: /净流|结余|余额/.test(s.name)
+        ? {
+            color: (params: { value: number }) => (Number(params.value) >= 0 ? positive : negative),
+          }
+        : undefined,
+      emphasis: { focus: 'series' },
+    })),
+  } as EChartsOption
+}
+function pie(rows: ChartRow[], centerText = ''): EChartsOption {
+  return {
+    color: palette,
+    tooltip: { trigger: 'item', formatter: '{b}: {c} ({d}%)' },
+    legend: {
+      type: 'scroll',
+      orient: 'vertical',
+      right: 0,
+      top: 'middle',
+      width: '34%',
+      textStyle: { color: '#62738a' },
+    },
+    graphic: centerText
+      ? [
+          {
+            type: 'text',
+            left: '31%',
+            top: '48%',
+            style: { text: centerText, textAlign: 'center', fill: '#182b43', fontSize: 15, fontWeight: 600 },
+          },
+        ]
+      : [],
+    series: [
+      {
+        type: 'pie',
+        radius: ['48%', '71%'],
+        center: ['31%', '52%'],
+        avoidLabelOverlap: true,
+        itemStyle: { borderColor: '#fff', borderWidth: 2, borderRadius: 4 },
+        label: { show: false },
+        emphasis: { label: { show: true } },
+        data: rows.map((x) => ({
+          name: x.label,
+          value: x.value,
+          itemStyle: x.color ? { color: x.color } : undefined,
+        })),
+      },
+    ],
+  } as EChartsOption
+}
+function rank(rows: ChartRow[], label = '金额'): EChartsOption {
+  const sorted = [...rows]
+    .sort((a, b) => b.value - a.value)
+    .slice(0, 12)
+    .reverse()
+  const option = axis(
+    sorted.map((x) => x.label),
+    [{ name: label, data: sorted.map((x) => x.value) }],
+    true,
+  )
+  if (sorted.some((row) => row.color))
+    (option.series as Array<{ data: unknown[] }>)[0].data = sorted.map((row) => ({
+      value: row.value,
+      itemStyle: { color: row.color ?? '#4175b5' },
+    }))
+  return option
+}
+function basicRows(
+  map: Map<string, { amount: Decimal; count: number }>,
+  label: (key: string) => string,
+  color?: (key: string) => string | undefined,
+): ChartRow[] {
+  return [...map]
+    .filter(([, v]) => v.amount.gt(0))
+    .map(([key, v]) => ({
+      label: label(key),
+      value: n(v.amount),
+      extra: `${v.count} 笔`,
+      color: color?.(key),
+    }))
+    .sort((a, b) => b.value - a.value)
+}
+function categoryColor(id: string, ledger: Ledger): string | undefined {
+  return ledger.categories.find((category) => category.categoryId === id)?.color
+}
+function comparisonColor(key: string): string {
+  let hash = 0
+  for (const character of key) hash = (hash * 31 + character.codePointAt(0)!) >>> 0
+  return palette[hash % palette.length]
+}
+function knownBalances(rows: Analytics['rows']): Map<string, Map<string, Decimal | null>> {
+  const grouped = new Map<string, Map<string, Transaction[]>>()
+  for (const { tx } of rows) {
+    if (!tx.balance) continue
+    let byDate = grouped.get(tx.accountId)
+    if (!byDate) {
+      byDate = new Map()
+      grouped.set(tx.accountId, byDate)
+    }
+    const hits = byDate.get(tx.bookingDate) ?? []
+    hits.push(tx)
+    byDate.set(tx.bookingDate, hits)
+  }
+  const result = new Map<string, Map<string, Decimal | null>>()
+  for (const [accountId, byDate] of grouped) {
+    const values = new Map<string, Decimal | null>()
+    for (const [date, hits] of byDate) {
+      if (hits.length === 1) values.set(date, moneyDecimal(hits[0].balance))
+      else if (hits.every((tx) => Boolean(tx.transactionTime))) {
+        const sorted = [...hits].sort((a, b) => b.transactionTime!.localeCompare(a.transactionTime!))
+        values.set(
+          date,
+          sorted[0].transactionTime === sorted[1].transactionTime ? null : moneyDecimal(sorted[0].balance),
+        )
+      } else values.set(date, null)
+    }
+    result.set(accountId, values)
+  }
+  return result
+}
+function balanceRows(ledger: Ledger, filter: DateFilter): Analytics['rows'] {
+  return ledger.transactions
+    .filter(
+      (tx) =>
+        tx.currency === filter.currency &&
+        (!filter.from || tx.bookingDate >= filter.from) &&
+        (!filter.to || tx.bookingDate <= filter.to) &&
+        (!filter.accountIds.length || filter.accountIds.includes(tx.accountId)),
+    )
+    .map((tx) => ({ tx, annotation: undefined }))
+}
+function monthlyCategory(analytics: Analytics, ledger: Ledger, percent: boolean, line = false): ChartView {
+  const months = analytics.monthly.map((x) => x.key)
+  const byCategory = new Map<string, Map<string, Decimal>>()
+  for (const { tx, annotation } of analytics.rows)
+    if (
+      (annotation?.nature === 'expense' || annotation?.nature === 'fee_or_interest_expense') &&
+      moneyDecimal(tx.amount).lt(0)
+    ) {
+      const parent =
+        ledger.categories.find((c) => c.categoryId === annotation.categoryId)?.parentId ??
+        annotation?.categoryId ??
+        'uncategorized'
+      const month = monthKey(tx.bookingDate)
+      let values = byCategory.get(parent)
+      if (!values) {
+        values = new Map()
+        byCategory.set(parent, values)
+      }
+      values.set(month, (values.get(month) ?? new Decimal(0)).plus(moneyDecimal(tx.amount).abs()))
+    }
+  const keys = [...byCategory]
+    .sort((a, b) =>
+      (analytics.categories.get(b[0])?.amount ?? new Decimal(0)).comparedTo(
+        analytics.categories.get(a[0])?.amount ?? new Decimal(0),
+      ),
+    )
+    .map((x) => x[0])
+  const visible = line ? keys.slice(0, 5) : keys
+  const series = visible.map((key) => ({
+    name: categoryLabel(key, ledger.categories),
+    color: categoryColor(key, ledger),
+    type: (line ? 'line' : 'bar') as 'line' | 'bar',
+    stack: line ? undefined : 'categories',
+    data: months.map((m) => {
+      const value = byCategory.get(key)?.get(m) ?? new Decimal(0)
+      const total = analytics.monthly.find((x) => x.key === m)?.gross ?? new Decimal(0)
+      return percent ? (total.gt(0) ? n(value.div(total).mul(100)) : null) : n(value)
+    }),
+  }))
+  const rows = months.flatMap((m) =>
+    visible.map((key) => ({
+      label: `${m} · ${categoryLabel(key, ledger.categories)}`,
+      value: n(byCategory.get(key)?.get(m) ?? new Decimal(0)),
+    })),
+  )
+  return view(axis(months, series, false, percent), rows)
+}
+function calendar(analytics: Analytics, month = false): ChartView {
+  const dates = analytics.daily.filter((d) => d.covered || d.count)
+  if (!dates.length) return { option: null, rows: [], reason: '没有确认覆盖或已记录的日期' }
+  const last = dates.at(-1)!.key
+  const range = month ? last.slice(0, 7) : last.slice(0, 4)
+  const chosen = dates.filter((d) => d.key.startsWith(range))
+  const rows = chosen.map((d) => ({ label: d.key, value: n(d.gross) }))
+  const max = Math.max(...rows.map((x) => x.value), 1)
+  return view(
+    {
+      tooltip: {
+        formatter: (p: { data?: [string, number] }) =>
+          `${p.data?.[0] ?? ''}<br/>消费总额：${p.data?.[1] ?? 0}`,
+      },
+      visualMap: {
+        min: 0,
+        max,
+        calculable: true,
+        orient: 'horizontal',
+        left: 'center',
+        bottom: 4,
+        inRange: { color: ['#e7f0f7', '#b5d1e7', '#719fc8', '#255b91'] },
+      },
+      calendar: {
+        range,
+        top: 35,
+        left: 38,
+        right: 25,
+        cellSize: month ? [37, 37] : [16, 17],
+        yearLabel: { show: false },
+        monthLabel: { color: '#62738a' },
+        dayLabel: { firstDay: 1, color: '#62738a' },
+        itemStyle: { borderColor: '#fff', borderWidth: 3 },
+      },
+      series: [{ type: 'heatmap', coordinateSystem: 'calendar', data: rows.map((x) => [x.label, x.value]) }],
+    } as EChartsOption,
+    rows,
+  )
+}
+export function chartDataset(
+  id: string,
+  analytics: Analytics,
+  ledger: Ledger,
+  filter: DateFilter,
+): ChartView {
+  const d = analytics.daily,
+    m = analytics.monthly,
+    w = analytics.weekly,
+    y = analytics.yearly
+  const dailyRows = (get: (b: Bucket) => Decimal) =>
+    d.filter((b) => b.count || b.covered).map((b) => ({ label: b.key, value: n(get(b)) }))
+  const monthRows = (get: (b: Bucket) => Decimal) => m.map((b) => ({ label: b.key, value: n(get(b)) }))
+  const monthBase = m.at(-1)?.key ?? ''
+  const monthDays = d.filter((b) => b.key.startsWith(monthBase))
+  switch (id) {
+    case 'C01': {
+      const rows = d
+        .filter((b) => b.count || b.covered)
+        .map((b) => ({ label: b.key, value: n(b.gross.minus(b.refund)) }))
+      return view(
+        axis(
+          d.map((b) => b.key),
+          [{ name: '净消费', data: d.map((b) => present(b, b.gross.minus(b.refund))) }],
+        ),
+        rows,
+      )
+    }
+    case 'C02':
+      return view(
+        axis(
+          d.map((x) => x.key),
+          [
+            { name: '真实收入', data: d.map((x) => present(x, x.income)) },
+            { name: '消费总额', data: d.map((x) => present(x, x.gross)) },
+          ],
+        ),
+        dailyRows((b) => b.income.plus(b.gross)),
+      )
+    case 'C03':
+      return view(
+        axis(
+          d.map((x) => x.key),
+          [
+            { name: '资金净流', data: d.map((x) => present(x, x.inflow.minus(x.outflow))) },
+            { name: '真实结余', data: d.map((x) => present(x, x.income.minus(x.net))) },
+          ],
+        ),
+        dailyRows((b) => b.inflow.minus(b.outflow)),
+      )
+    case 'C04':
+      return view(
+        axis(
+          w.map((x) => x.key),
+          [{ name: '消费总额', data: w.map((x) => n(x.gross)) }],
+        ),
+        w.map((x) => ({ label: x.key, value: n(x.gross) })),
+      )
+    case 'C05':
+      return view(
+        axis(
+          m.map((x) => x.key),
+          [{ name: '消费总额', type: 'line', data: m.map((x) => n(x.gross)) }],
+        ),
+        monthRows((b) => b.gross),
+      )
+    case 'C06':
+      return view(
+        axis(
+          m.map((x) => x.key),
+          [
+            { name: '真实收入', data: m.map((x) => n(x.income)) },
+            { name: '消费总额', data: m.map((x) => n(x.gross)) },
+          ],
+        ),
+        monthRows((b) => b.income.plus(b.gross)),
+      )
+    case 'C07':
+      return view(
+        axis(
+          m.map((x) => x.key),
+          [{ name: '真实结余', data: m.map((x) => n(x.income.minus(x.net))) }],
+        ),
+        monthRows((b) => b.income.minus(b.net)),
+      )
+    case 'C08': {
+      const rows = m
+        .filter((x) => x.income.gt(0))
+        .map((x) => ({
+          label: x.key,
+          value: n(x.income.minus(x.net).div(x.income).mul(100)),
+        }))
+      return view(
+        axis(
+          m.map((x) => x.key),
+          [
+            {
+              name: '结余率',
+              type: 'line',
+              data: m.map((x) => (x.income.gt(0) ? n(x.income.minus(x.net).div(x.income).mul(100)) : null)),
+            },
+          ],
+          false,
+          true,
+        ),
+        rows,
+      )
+    }
+    case 'C09': {
+      const averages = d.map((b, i) => {
+        const window = d.slice(Math.max(0, i - 6), i + 1)
+        return {
+          label: b.key,
+          value:
+            window.length === 7 && window.every((day) => day.covered)
+              ? n(window.reduce((sum, day) => sum.plus(day.net), new Decimal(0)).div(7))
+              : null,
+        }
+      })
+      const rows = averages.filter((row): row is { label: string; value: number } => row.value !== null)
+      return view(
+        axis(
+          averages.map((x) => x.label),
+          [
+            {
+              name: '七日平均',
+              type: 'line',
+              data: averages.map((x) => x.value),
+            },
+          ],
+        ),
+        rows,
+        '没有连续七日确认覆盖的数据',
+      )
+    }
+    case 'C10': {
+      let total = new Decimal(0)
+      const rows = monthDays.map((b) => ({ label: b.key, value: n((total = total.plus(b.net))) }))
+      return view(
+        axis(
+          rows.map((x) => x.label),
+          [
+            {
+              name: '累计净消费',
+              type: 'line',
+              area: true,
+              data: rows.map((x, i) => (monthDays.slice(0, i + 1).every((v) => v.covered) ? x.value : null)),
+            },
+          ],
+        ),
+        rows,
+      )
+    }
+    case 'C11': {
+      const months = m.slice(-2).map((x) => x.key)
+      const days = Array.from({ length: 31 }, (_, i) => String(i + 1).padStart(2, '0'))
+      const series = months.map((month) => {
+        let total = new Decimal(0)
+        return {
+          name: month,
+          type: 'line' as const,
+          data: days.map((day) => {
+            const b = d.find((x) => x.key === `${month}-${day}`)
+            if (!b) return null
+            total = total.plus(b.net)
+            return b.covered ? n(total) : null
+          }),
+        }
+      })
+      const rows = months.flatMap((month) =>
+        d.filter((b) => b.key.startsWith(month)).map((b) => ({ label: b.key, value: n(b.net) })),
+      )
+      return view(axis(days, series), rows, '至少需要两个可比较月份')
+    }
+    case 'C12': {
+      const year = y.at(-1)?.key ?? ''
+      let total = new Decimal(0)
+      const rows = d
+        .filter((b) => b.key.startsWith(year))
+        .map((b) => ({ label: b.key, value: n((total = total.plus(b.net))) }))
+      return view(
+        axis(
+          rows.map((x) => x.label),
+          [{ name: '年度累计净消费', type: 'line', area: true, data: rows.map((x) => x.value) }],
+        ),
+        rows,
+      )
+    }
+    case 'C13': {
+      const rows = basicRows(
+        analytics.categories,
+        (k) => categoryLabel(k, ledger.categories),
+        (k) => categoryColor(k, ledger),
+      )
+      return view(pie(rows, '消费总额'), rows)
+    }
+    case 'C14': {
+      const rows = basicRows(
+        analytics.categories,
+        (k) => categoryLabel(k, ledger.categories),
+        (k) => categoryColor(k, ledger),
+      )
+      return view(rank(rows), rows)
+    }
+    case 'C15': {
+      const rows = [...analytics.categories].map(([k, v]) => ({
+        label: categoryLabel(k, ledger.categories),
+        value: v.count,
+        extra: `${n(v.amount)} ${filter.currency}`,
+        color: categoryColor(k, ledger),
+      }))
+      return view(rank(rows, '笔数'), rows)
+    }
+    case 'C16':
+    case 'C17': {
+      const rows = basicRows(
+        analytics.categories,
+        (k) => categoryLabel(k, ledger.categories),
+        (k) => categoryColor(k, ledger),
+      )
+      const children = rows.map((r) => {
+        const cat = ledger.categories.find((c) => c.name === r.label)
+        return {
+          name: r.label,
+          value: r.value,
+          itemStyle: { color: r.color },
+          children: [...analytics.subcategories]
+            .filter(
+              ([id]) => ledger.categories.find((c) => c.categoryId === id)?.parentId === cat?.categoryId,
+            )
+            .map(([id, v]) => ({ name: categoryLabel(id, ledger.categories), value: n(v.amount) })),
+        }
+      })
+      return view(
+        {
+          color: palette,
+          tooltip: { formatter: '{b}: {c}' },
+          series: [
+            id === 'C16'
+              ? {
+                  type: 'treemap',
+                  data: children,
+                  roam: false,
+                  leafDepth: 1,
+                  breadcrumb: { show: true },
+                  label: { show: true, formatter: '{b}' },
+                }
+              : { type: 'sunburst', data: children, radius: ['18%', '85%'], label: { rotate: 'radial' } },
+          ],
+        } as EChartsOption,
+        rows,
+      )
+    }
+    case 'C18':
+      return monthlyCategory(analytics, ledger, false)
+    case 'C19':
+      return monthlyCategory(analytics, ledger, true)
+    case 'C20':
+      return monthlyCategory(analytics, ledger, false, true)
+    case 'C21':
+      return calendar(analytics)
+    case 'C22':
+      return calendar(analytics, true)
+    case 'C23': {
+      const days = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
+      const values = days.map(() => new Decimal(0))
+      for (const b of d) {
+        const day = new Date(`${b.key}T00:00:00Z`).getUTCDay()
+        values[day === 0 ? 6 : day - 1] = values[day === 0 ? 6 : day - 1].plus(b.gross)
+      }
+      const rows = days.map((label, i) => ({ label, value: n(values[i]) }))
+      return view(axis(days, [{ name: '消费总额', data: rows.map((x) => x.value) }]), rows)
+    }
+    case 'C24': {
+      const matrix = new Map<string, number>()
+      let count = 0
+      for (const { tx, annotation } of analytics.rows)
+        if (annotation?.nature === 'expense' && tx.transactionTime) {
+          const day = new Date(`${tx.bookingDate}T00:00:00Z`).getUTCDay()
+          const key = `${day === 0 ? 6 : day - 1}-${Number(tx.transactionTime.slice(0, 2))}`
+          matrix.set(key, (matrix.get(key) ?? 0) + n(moneyDecimal(tx.amount).abs()))
+          count++
+        }
+      const rows = [...matrix].map(([label, value]) => ({ label, value }))
+      return view(
+        {
+          tooltip: { position: 'top' },
+          grid: { top: 20, bottom: 60, left: 60, right: 25 },
+          xAxis: { type: 'category', data: Array.from({ length: 24 }, (_, i) => `${i}时`) },
+          yAxis: { type: 'category', data: ['周一', '周二', '周三', '周四', '周五', '周六', '周日'] },
+          visualMap: {
+            min: 0,
+            max: Math.max(...rows.map((x) => x.value), 1),
+            calculable: true,
+            orient: 'horizontal',
+            bottom: 0,
+            left: 'center',
+            inRange: { color: ['#e8f0f7', '#4175b5'] },
+          },
+          series: [
+            {
+              type: 'heatmap',
+              data: [...matrix].map(([key, value]) => [
+                Number(key.split('-')[1]),
+                Number(key.split('-')[0]),
+                value,
+              ]),
+            },
+          ],
+        } as EChartsOption,
+        rows,
+        `仅 ${count} 笔有可信时间`,
+      )
+    }
+    case 'C25':
+      return view(
+        axis(
+          d.map((x) => x.key),
+          [{ name: '消费笔数', data: d.map((x) => (x.covered || x.count ? x.expenseCount : null)) }],
+        ),
+        d.filter((x) => x.covered || x.count).map((x) => ({ label: x.key, value: x.expenseCount })),
+      )
+    case 'C26': {
+      const bounds = [0, 20, 50, 100, 200, 500, 1000, Infinity]
+      const counts = Array(7).fill(0) as number[]
+      for (const { tx, annotation } of analytics.rows)
+        if (
+          (annotation?.nature === 'expense' || annotation?.nature === 'fee_or_interest_expense') &&
+          moneyDecimal(tx.amount).lt(0)
+        ) {
+          const v = n(moneyDecimal(tx.amount).abs())
+          const i = bounds.findIndex((b, j) => j < bounds.length - 1 && v >= b && v < bounds[j + 1])
+          if (i >= 0) counts[i]++
+        }
+      const rows = counts.map((value, i) => ({
+        label: i === 6 ? '1000+' : `${bounds[i]}–${bounds[i + 1]}`,
+        value,
+      }))
+      return view(
+        axis(
+          rows.map((x) => x.label),
+          [{ name: '笔数', data: counts }],
+        ),
+        analytics.expenseCount ? rows : [],
+      )
+    }
+    case 'C28': {
+      const rows = analytics.rows
+        .filter(({ tx, annotation }) => annotation?.nature === 'expense' && moneyDecimal(tx.amount).lt(0))
+        .map(({ tx }) => ({ label: tx.bookingDate, value: n(moneyDecimal(tx.amount).abs()) }))
+      return view(
+        {
+          tooltip: { trigger: 'item' },
+          xAxis: { type: 'time' },
+          yAxis: { type: 'value' },
+          dataZoom: [{ type: 'inside' }, { type: 'slider' }],
+          series: [{ type: 'scatter', symbolSize: 8, data: rows.map((x) => [x.label, x.value]) }],
+        } as EChartsOption,
+        rows,
+      )
+    }
+    case 'C29': {
+      const rows = analytics.rows
+        .filter(
+          ({ tx, annotation }) =>
+            (annotation?.nature === 'expense' || annotation?.nature === 'fee_or_interest_expense') &&
+            moneyDecimal(tx.amount).lt(0),
+        )
+        .map(({ tx }) => ({
+          label: `${tx.bookingDate} · ${tx.counterpartyName || tx.summary || '未知'}`,
+          value: n(moneyDecimal(tx.amount).abs()),
+        }))
+        .sort((a, b) => b.value - a.value)
+        .slice(0, 10)
+      return view(rank(rows), rows)
+    }
+    case 'C30': {
+      const rows = basicRows(analytics.merchants, (k) => k, comparisonColor)
+      return view(rank(rows), rows)
+    }
+    case 'C31': {
+      const rows = [...analytics.merchants]
+        .map(([k, v]) => ({
+          label: k,
+          value: v.count,
+          extra: `金额 ${n(v.amount)}`,
+          color: comparisonColor(k),
+        }))
+        .sort((a, b) => b.value - a.value)
+      return view(rank(rows, '笔数'), rows)
+    }
+    case 'C32': {
+      const rows = [...analytics.merchants]
+        .filter(([, v]) => v.count >= 2)
+        .map(([k, v]) => ({
+          label: k,
+          value: n(v.amount.div(v.count)),
+          extra: `${v.count} 笔`,
+          color: comparisonColor(k),
+        }))
+        .sort((a, b) => b.value - a.value)
+      return view(rank(rows, '客单价'), rows, '没有交易次数至少两笔的商户')
+    }
+    case 'C33': {
+      const merchant = [...analytics.merchants].sort((a, b) => b[1].amount.comparedTo(a[1].amount))[0]?.[0]
+      const rows = m.map((b) => ({
+        label: b.key,
+        value: analytics.rows
+          .filter(
+            ({ tx, annotation }) =>
+              tx.counterpartyName === merchant &&
+              monthKey(tx.bookingDate) === b.key &&
+              annotation?.nature === 'expense',
+          )
+          .reduce((a, { tx }) => a + n(moneyDecimal(tx.amount).abs()), 0),
+      }))
+      return view(
+        axis(
+          rows.map((x) => x.label),
+          [{ name: merchant || '商户', type: 'line', data: rows.map((x) => x.value) }],
+        ),
+        merchant ? rows : [],
+        '没有已确认消费商户',
+      )
+    }
+    case 'C34': {
+      const sorted = basicRows(analytics.merchants, (k) => k)
+      let cumulative = 0
+      const total = sorted.reduce((a, x) => a + x.value, 0)
+      const rows = sorted.map((x) => ({
+        label: x.label,
+        value: total ? Math.round(((cumulative += x.value) / total) * 10000) / 100 : 0,
+        extra: `金额 ${x.value}`,
+      }))
+      return view(
+        axis(
+          rows.map((x) => x.label),
+          [{ name: '累计占比', type: 'line', data: rows.map((x) => x.value) }],
+          false,
+          true,
+        ),
+        rows,
+      )
+    }
+    case 'C35': {
+      const rows = analytics.balances
+        .filter((x) => x.value)
+        .map((x) => ({
+          label: x.account.displayName,
+          value: n(moneyDecimal(x.value)),
+          extra: `截至 ${x.date}`,
+        }))
+      const hasNegative = rows.some((row) => row.value < 0)
+      return view(
+        hasNegative
+          ? axis(
+              rows.map((row) => row.label),
+              [
+                { name: '非负余额', data: rows.map((row) => Math.max(0, row.value)) },
+                { name: '负余额', data: rows.map((row) => Math.min(0, row.value)) },
+              ],
+              true,
+            )
+          : pie(
+              rows.filter((row) => row.value > 0),
+              '账户余额',
+            ),
+        rows.filter((row) => hasNegative || row.value > 0),
+        '没有可确定的账户余额',
+      )
+    }
+    case 'C36': {
+      const balances = knownBalances(balanceRows(ledger, filter))
+      const accountIds = ledger.accounts
+        .filter((a) => a.active && balances.has(a.accountId))
+        .map((a) => a.accountId)
+      const dates = [...new Set([...balances.values()].flatMap((items) => [...items.keys()]))].sort()
+      const series = accountIds.map((id) => ({
+        name: ledger.accounts.find((a) => a.accountId === id)?.displayName ?? id,
+        type: 'line' as const,
+        step: 'end' as const,
+        data: dates.map((date) => {
+          const value = balances.get(id)?.get(date)
+          return value ? n(value) : null
+        }),
+      }))
+      const rows = dates.flatMap((date) =>
+        accountIds.flatMap((id) => {
+          const value = balances.get(id)?.get(date)
+          return value === null || value === undefined
+            ? []
+            : [
+                {
+                  label: `${date} · ${ledger.accounts.find((a) => a.accountId === id)?.displayName ?? id}`,
+                  value: n(value),
+                },
+              ]
+        }),
+      )
+      return view(axis(dates, series), rows, '没有可按时间确定顺序的账户余额记录')
+    }
+    case 'C37': {
+      const balances = knownBalances(balanceRows(ledger, filter))
+      const relevantIds = new Set(
+        ledger.transactions.filter((tx) => tx.currency === filter.currency).map((tx) => tx.accountId),
+      )
+      const accounts = ledger.accounts.filter(
+        (a) =>
+          a.active &&
+          (relevantIds.has(a.accountId) ||
+            ledger.coverage.some(
+              (item) => item.accountId === a.accountId && item.currency === filter.currency,
+            )) &&
+          (!filter.accountIds.length || filter.accountIds.includes(a.accountId)),
+      )
+      const dates = [...new Set([...balances.values()].flatMap((items) => [...items.keys()]))].sort()
+      const rows = dates.flatMap((date) => {
+        const values = accounts.map((account) => {
+          const covered = ledger.coverage.some(
+            (item) =>
+              item.confirmed &&
+              item.accountId === account.accountId &&
+              item.currency === filter.currency &&
+              item.startDate <= date &&
+              date <= item.endDate,
+          )
+          return covered ? (balances.get(account.accountId)?.get(date) ?? null) : null
+        })
+        return accounts.length && values.every((value) => value !== null)
+          ? [{ label: date, value: n(values.reduce<Decimal>((sum, v) => sum.plus(v!), new Decimal(0))) }]
+          : []
+      })
+      return view(
+        axis(dates, [
+          {
+            name: '同日确定余额合计',
+            type: 'line',
+            data: dates.map((date) => rows.find((row) => row.label === date)?.value ?? null),
+          },
+        ]),
+        rows,
+        '没有所有选中账户同日可确定余额的记录',
+      )
+    }
+    case 'C38': {
+      const rows = [...analytics.banks].map(([label, v]) => ({
+        label,
+        value: n(v.inflow.minus(v.outflow)),
+        extra: `流入 ${n(v.inflow)}；流出 ${n(v.outflow)}`,
+      }))
+      return view(
+        axis(
+          rows.map((x) => x.label),
+          [
+            { name: '资金流入', data: [...analytics.banks].map(([, v]) => n(v.inflow)) },
+            { name: '资金流出', data: [...analytics.banks].map(([, v]) => n(v.outflow)) },
+          ],
+        ),
+        rows,
+      )
+    }
+    case 'C39': {
+      const rows = [...analytics.banks]
+        .filter(([, v]) => v.expense.gt(0))
+        .map(([label, v]) => ({ label, value: n(v.expense) }))
+      return view(pie(rows, '消费总额'), rows)
+    }
+    case 'C40': {
+      const rows = [...analytics.revenueSources]
+        .filter(([, v]) => v.gt(0))
+        .map(([k, v]) => ({ label: categoryLabel(k, ledger.categories), value: n(v) }))
+      return view(pie(rows, '真实收入'), rows)
+    }
+    case 'C48': {
+      const counts = new Map<string, number>()
+      for (const { annotation } of analytics.rows) {
+        const key =
+          annotation?.classificationStatus === 'manual'
+            ? '人工确认'
+            : annotation?.classificationStatus === 'rule'
+              ? '规则建议'
+              : '待确认'
+        counts.set(key, (counts.get(key) ?? 0) + 1)
+      }
+      const rows = [...counts].map(([label, value]) => ({ label, value }))
+      return view(pie(rows, '笔数'), rows)
+    }
+    case 'C49': {
+      const rows = ledger.coverage
+        .filter((c) => c.currency === filter.currency && c.confirmed)
+        .map((c) => ({
+          label: ledger.accounts.find((a) => a.accountId === c.accountId)?.displayName ?? c.accountId,
+          value: datesBetween(c.startDate, c.endDate).length,
+          extra: `${c.startDate} 至 ${c.endDate}`,
+        }))
+      return view(rank(rows, '确认覆盖天数'), rows, '尚未登记确认的账单覆盖区间')
+    }
+    case 'C50':
+      return view(
+        axis(
+          y.map((x) => x.key),
+          [
+            { name: '真实收入', data: y.map((x) => n(x.income)) },
+            { name: '净消费', data: y.map((x) => n(x.net)) },
+          ],
+        ),
+        y.map((x) => ({ label: x.key, value: n(x.income.minus(x.net)) })),
+      )
+    default:
+      return { option: null, rows: [], reason: '此分析视图需要更多数据或尚未实现' }
+  }
+}

@@ -1,0 +1,303 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, ref } from 'vue'
+import { useLedgerStore } from '../stores/ledger'
+
+type PdfEntry = {
+  id: number
+  file: File
+  password: string
+  needsPassword: boolean | 'unknown' | null
+  state: string
+  detail: string
+  parsed: number
+  unparsed: number
+}
+type PdfReport = {
+  files: { file: string; status: string; parsed?: number; unparsed?: number; error?: string }[]
+  summary: { exported: number; duplicate_files: number; failed_files: number }
+  issues?: unknown[]
+}
+type PdfResult = { xlsx: Uint8Array | null; report: PdfReport; requiresReview: boolean }
+type PdfMessage = {
+  type: string
+  id?: number
+  needsPassword?: boolean
+  progress?: { index: number; name: string; stage: string; page: number; pages: number }
+  result?: PdfResult
+  error?: string
+}
+
+const emit = defineEmits<{ generated: [file: File, automatic: boolean]; reset: [] }>()
+const props = defineProps<{ importError?: string }>()
+const store = useLedgerStore()
+const entries = ref<PdfEntry[]>([])
+const busy = ref(false)
+const autoImport = ref(false)
+const reviewConfirmed = ref(false)
+const result = ref<PdfResult | null>(null)
+const message = ref('')
+const progressText = ref('')
+const progressPercent = ref(0)
+const tally = ref({ ok: 0, failed: 0, review: 0, duplicate: 0, unknown: 0 })
+let serial = 0
+let probeWorker: Worker | null = null
+let convertWorker: Worker | null = null
+const checking = computed(() => entries.value.some((entry) => entry.needsPassword === null))
+const stages: Record<string, string> = {
+  reading: '读取文件', extracting: '提取页面', normalizing: '整理流水', ok: '转换成功',
+  review: '需要核对', no_transactions: '未提取到交易', duplicate: '重复文件，已跳过',
+  password_required: '需要打开密码', wrong_password: '密码错误', failed: '转换失败',
+}
+function resetResult() {
+  emit('reset')
+  result.value = null
+  reviewConfirmed.value = false
+  tally.value = { ok: 0, failed: 0, review: 0, duplicate: 0, unknown: 0 }
+}
+function ensureProbeWorker(): Worker {
+  if (probeWorker) return probeWorker
+  const worker = new Worker(new URL('../workers/bank-pdf.worker.ts', import.meta.url), { type: 'module' })
+  probeWorker = worker
+  worker.onmessage = (event: MessageEvent<PdfMessage>) => {
+    if (probeWorker !== worker) return
+    const entry = entries.value.find((item) => item.id === event.data.id)
+    if (!entry) return
+    if (event.data.type === 'probe_result') {
+      entry.needsPassword = Boolean(event.data.needsPassword)
+      entry.detail = entry.needsPassword ? '需要打开密码，请填写' : '无需密码'
+    } else if (event.data.type === 'probe_error') {
+      entry.needsPassword = 'unknown'
+      entry.detail = '无法预检，转换时再次检查'
+    }
+  }
+  worker.onerror = () => {
+    worker.terminate()
+    probeWorker = null
+    for (const entry of entries.value.filter((item) => item.needsPassword === null)) {
+      entry.needsPassword = 'unknown'
+      entry.detail = '无法预检，转换时再次检查'
+    }
+  }
+  return worker
+}
+function addFiles(files: FileList | File[]) {
+  if (busy.value) return
+  const incoming = Array.from(files)
+  const pdfs = incoming.filter((file) => /\.pdf$/i.test(file.name) || file.type === 'application/pdf')
+  if (pdfs.length) resetResult()
+  for (const file of pdfs) {
+    const entry: PdfEntry = { id: ++serial, file, password: '', needsPassword: null, state: '', detail: '正在检查密码要求…', parsed: 0, unparsed: 0 }
+    entries.value.push(entry)
+    try {
+      ensureProbeWorker().postMessage({ type: 'probe', id: entry.id, file })
+    } catch {
+      entry.needsPassword = 'unknown'
+      entry.detail = '无法预检，转换时再次检查'
+    }
+  }
+  message.value = incoming.length > pdfs.length ? '已忽略非 PDF 文件；其他文件已追加。' : pdfs.length ? '文件已追加，已填写的密码保持不变。' : '请选择 PDF 文件。'
+}
+function selectFiles(event: Event) {
+  const input = event.target as HTMLInputElement
+  if (input.files) addFiles(input.files)
+  input.value = ''
+}
+function dropFiles(event: DragEvent) {
+  if (event.dataTransfer?.files) addFiles(event.dataTransfer.files)
+}
+function removeFile(id: number) {
+  if (busy.value) return
+  const entry = entries.value.find((item) => item.id === id)
+  if (entry) entry.password = ''
+  entries.value = entries.value.filter((item) => item.id !== id)
+  resetResult()
+}
+function clearFiles() {
+  if (busy.value) return
+  for (const entry of entries.value) entry.password = ''
+  entries.value = []
+  probeWorker?.terminate()
+  probeWorker = null
+  resetResult()
+  message.value = '文件列表已清空。'
+}
+function stopConversion() {
+  convertWorker?.terminate()
+  convertWorker = null
+  busy.value = false
+}
+function cancelConversion() {
+  stopConversion()
+  resetResult()
+  message.value = '转换已取消，可重新填写密码后再试。'
+}
+function finishResult(batch: PdfEntry[], outcomes: Map<number, string>, converted: PdfResult) {
+  result.value = converted
+  const counts = { ok: 0, failed: 0, review: 0, duplicate: 0, unknown: 0 }
+  let fileIndex = 0
+  for (const entry of batch) {
+    const stage = outcomes.get(entry.id)
+    const report = stage === 'duplicate' ? null : converted.report.files[fileIndex++]
+    const state = stage === 'duplicate' ? 'duplicate' : (report?.status ?? stage ?? 'unknown')
+    entry.state = state
+    entry.parsed = report?.parsed ?? 0
+    entry.unparsed = report?.unparsed ?? 0
+    entry.detail = state === 'review' ? `已提取 ${entry.parsed} 笔，异常 ${entry.unparsed} 条；请核对` :
+      state === 'ok' ? `转换成功 · ${entry.parsed} 笔` :
+      state === 'duplicate' ? '重复文件，已跳过' :
+      state === 'wrong_password' ? '密码错误，请重新输入' :
+      state === 'password_required' ? '缺少密码，请填写后重试' :
+      report?.error || stages[state] || '状态未知，请查看报告'
+    if (state === 'ok' || state === 'review' || state === 'duplicate') counts[state]++
+    else if (['failed', 'no_transactions', 'password_required', 'wrong_password'].includes(state)) counts.failed++
+    else counts.unknown++
+    if (state === 'wrong_password' || state === 'password_required') entry.needsPassword = true
+  }
+  tally.value = counts
+  progressPercent.value = 100
+  message.value = converted.requiresReview
+    ? '部分文件失败或存在解析异常。XLSX 仅包含已提取结果；请下载检查报告并确认后再入库。'
+    : `转换完成，共提取 ${converted.report.summary.exported} 笔。`
+  stopConversion()
+  if (autoImport.value && !converted.requiresReview && converted.xlsx && store.mode !== 'demo') sendToDatabase(true)
+}
+function startConversion() {
+  if (busy.value || !entries.value.length || checking.value) return
+  const missing = entries.value.filter((entry) => entry.needsPassword === true && !entry.password)
+  if (missing.length) {
+    for (const entry of missing) entry.detail = '缺少密码：请填写后再转换'
+    message.value = `有 ${missing.length} 份加密 PDF 尚未填写密码。`
+    return
+  }
+  resetResult()
+  message.value = ''
+  const batch = [...entries.value]
+  const outcomes = new Map<number, string>()
+  let worker: Worker
+  try {
+    worker = new Worker(new URL('../workers/bank-pdf.worker.ts', import.meta.url), { type: 'module' })
+  } catch {
+    message.value = '无法启动 PDF Worker，请检查依赖是否安装。'
+    return
+  }
+  convertWorker = worker
+  busy.value = true
+  worker.onmessage = (event: MessageEvent<PdfMessage>) => {
+    if (convertWorker !== worker) return
+    const data = event.data
+    if (data.type === 'progress' && data.progress) {
+      const progress = data.progress
+      const entry = batch[progress.index]
+      if (entry) {
+        outcomes.set(entry.id, progress.stage)
+        entry.state = progress.stage
+        entry.detail = progress.stage === 'wrong_password' ? '密码错误，请重新输入' : stages[progress.stage] || progress.stage
+        if (progress.stage === 'wrong_password' || progress.stage === 'password_required') entry.needsPassword = true
+      }
+      progressText.value = `${progress.name}：${stages[progress.stage] || progress.stage}${progress.pages ? ` ${progress.page}/${progress.pages}` : ''}`
+      progressPercent.value = progress.pages ? Math.round((progress.page / progress.pages) * 100) : 0
+    } else if (data.type === 'result' && data.result) finishResult(batch, outcomes, data.result)
+    else if (data.type === 'error' || data.type === 'cancelled') {
+      stopConversion()
+      message.value = data.error || '转换未完成，请重试。'
+    }
+  }
+  worker.onerror = () => {
+    stopConversion()
+    message.value = 'PDF Worker 或 WASM 加载失败，请检查依赖。'
+  }
+  try {
+    worker.postMessage({ type: 'convert', id: 1, inputs: batch.map((entry) => ({ file: entry.file, password: entry.password || undefined })) })
+    for (const entry of batch) entry.password = ''
+  } catch {
+    stopConversion()
+    message.value = '无法提交转换任务，请重试。'
+  }
+}
+function download(bytes: Uint8Array, name: string, mime: string) {
+  const buffer = bytes.slice().buffer as ArrayBuffer
+  const url = URL.createObjectURL(new Blob([buffer], { type: mime }))
+  const link = document.createElement('a')
+  link.href = url
+  link.download = name
+  document.body.append(link)
+  link.click()
+  link.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+function downloadXlsx() {
+  if (result.value?.xlsx) download(result.value.xlsx, '银行流水总表.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+}
+function downloadReport() {
+  if (result.value) download(new TextEncoder().encode(JSON.stringify(result.value.report, null, 2)), 'PDF流水检查报告.json', 'application/json')
+}
+function sendToDatabase(automatic = false) {
+  if (!result.value?.xlsx || store.mode === 'demo') return
+  if (result.value.requiresReview && !reviewConfirmed.value) {
+    message.value = '请先下载或查看检查报告，勾选异常确认后再导入。'
+    return
+  }
+  const buffer = result.value.xlsx.slice().buffer as ArrayBuffer
+  emit('generated', new File([buffer], '银行流水总表.xlsx', { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), automatic)
+  message.value = automatic ? '已送入财务数据库自动预检；若有疑点将停在人工确认步骤。' : '已送入下方 Excel 导入预检，请检查后确认入库。'
+}
+onBeforeUnmount(() => {
+  stopConversion()
+  probeWorker?.terminate()
+  for (const entry of entries.value) entry.password = ''
+})
+</script>
+
+<template>
+  <section class="panel pdf-import-panel">
+    <div class="section-heading">
+      <div>
+        <span class="eyebrow">PDF IMPORT</span>
+        <h2>PDF 银行流水一站式导入</h2>
+        <p>在浏览器本地转换 PDF，再进入现有财务数据库预检；原文件和密码不会上传。</p>
+      </div>
+      <span class="step-indicator">v2.4.0-js.2</span>
+    </div>
+    <div v-if="store.mode === 'demo'" class="notice">演示模式可转换和下载；入库前请切换为本地账本或云账本。</div>
+    <div class="upload-zone pdf-drop-zone" @dragover.prevent @drop.prevent="dropFiles">
+      <div class="upload-symbol">PDF</div>
+      <h3>拖入多份 PDF，或多次选择追加</h3>
+      <p>每份最多 50 MiB、1000 页；加密文件会单独提示密码。</p>
+      <input aria-label="选择 PDF 文件" type="file" accept=".pdf,application/pdf" multiple :disabled="busy" @change="selectFiles" />
+    </div>
+    <div v-if="entries.length" class="pdf-queue">
+      <div v-for="entry in entries" :key="entry.id" class="pdf-entry">
+        <div class="pdf-entry-main">
+          <strong>{{ store.ledger.settings.privacy ? '••••.pdf' : entry.file.name }}</strong>
+          <small>{{ (entry.file.size / 1048576).toFixed(1) }} MiB</small>
+          <span :class="{ 'error-text': ['wrong_password', 'password_required', 'failed'].includes(entry.state) }" role="status">{{ entry.detail }}</span>
+        </div>
+        <input v-if="entry.needsPassword !== false" v-model="entry.password" type="password" autocomplete="off" :aria-label="`${entry.file.name} 的打开密码`" :placeholder="entry.needsPassword === true ? '必填：PDF 打开密码' : '如有需要，输入密码'" :disabled="busy" />
+        <button class="ghost" type="button" :disabled="busy" @click="removeFile(entry.id)">移除</button>
+      </div>
+    </div>
+    <div class="pdf-actions button-row">
+      <button class="primary" type="button" :disabled="busy || checking || !entries.length" @click="startConversion">{{ busy ? '正在转换…' : '开始转换' }}</button>
+      <button class="ghost" type="button" :disabled="!busy" @click="cancelConversion">取消</button>
+      <button class="ghost" type="button" :disabled="busy || !entries.length" @click="clearFiles">清空文件</button>
+      <label class="checkbox"><input v-model="autoImport" type="checkbox" :disabled="busy" />转换无异常时自动入库</label>
+    </div>
+    <div v-if="busy" class="import-progress"><span>{{ progressText }} · {{ progressPercent }}%</span><div><i :style="{ width: progressPercent + '%' }"></i></div></div>
+    <div v-if="result" class="pdf-result">
+      <h3>本次转换结果</h3>
+      <div class="pdf-stats">
+        <span>文件总数 <b>{{ entries.length }}</b></span><span>成功 <b>{{ tally.ok }}</b></span>
+        <span>失败 <b>{{ tally.failed }}</b></span><span>待核对 <b>{{ tally.review }}</b></span>
+        <span>重复跳过 <b>{{ tally.duplicate }}</b></span><span v-if="tally.unknown">状态未知 <b>{{ tally.unknown }}</b></span>
+        <span>导出交易 <b>{{ result.report.summary.exported }}</b></span>
+      </div>
+      <label v-if="result.requiresReview && result.xlsx" class="checkbox pdf-review"><input v-model="reviewConfirmed" type="checkbox" />我已查看检查报告，确认继续导入已提取的部分或待核对结果</label>
+      <div class="button-row">
+        <button class="ghost" type="button" :disabled="!result.xlsx" @click="downloadXlsx">下载 XLSX</button>
+        <button class="ghost" type="button" @click="downloadReport">下载检查报告</button>
+        <button class="primary" type="button" :disabled="!result.xlsx || store.mode === 'demo' || (result.requiresReview && !reviewConfirmed)" @click="sendToDatabase(false)">导入财务数据库</button>
+      </div>
+    </div>
+    <p v-if="message || props.importError" class="notice" :class="{ warning: result?.requiresReview || !!props.importError }" role="status">{{ props.importError || message }}</p>
+  </section>
+</template>

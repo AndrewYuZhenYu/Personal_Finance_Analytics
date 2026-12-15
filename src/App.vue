@@ -1,0 +1,1688 @@
+<script setup lang="ts">
+import { computed, defineAsyncComponent, onMounted, ref, watch } from 'vue'
+import Decimal from 'decimal.js'
+import {
+  LayoutDashboard,
+  ChartNoAxesCombined,
+  CircleDollarSign,
+  ReceiptText,
+  Landmark,
+  Store,
+  Database,
+  Tags,
+  ChartColumnIncreasing,
+  Settings2,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Search,
+  Shield,
+  Moon,
+  Sun,
+  Download,
+  Upload,
+  RotateCcw,
+  BookOpen,
+  Wallet,
+  ListFilter,
+} from 'lucide-vue-next'
+import ChartCard from './components/ChartCard.vue'
+const ImportWizard = defineAsyncComponent(() => import('./components/ImportWizard.vue'))
+const PdfImportPanel = defineAsyncComponent(() => import('./components/PdfImportPanel.vue'))
+const CloudPanel = defineAsyncComponent(() => import('./components/CloudPanel.vue'))
+const ReconciliationPanel = defineAsyncComponent(() => import('./components/ReconciliationPanel.vue'))
+const CategoryManager = defineAsyncComponent(() => import('./components/CategoryManager.vue'))
+import { chartRegistry, p0Charts } from './charts/registry'
+import { selected } from './domain/analytics'
+import { backupBlob, downloadBlob, exportCsv, exportStandardXlsx, validateBackup } from './domain/backup'
+import { categoryName, merchantKeyFor, normalizeMerchantRule } from './domain/categories'
+import { addDays, localToday } from './domain/dates'
+import { formatAmount, moneyDecimal } from './domain/money'
+import type {
+  Account,
+  Annotation,
+  Batch,
+  Category,
+  Correction,
+  Coverage,
+  Ledger,
+  Link,
+  Nature,
+  Rule,
+  Transaction,
+} from './domain/types'
+import { useLedgerStore } from './stores/ledger'
+
+const store = useLedgerStore()
+const importWizard = ref<{ importGeneratedFile: (file: File, automatic: boolean) => boolean } | null>(null)
+const pdfImportError = ref('')
+function acceptPdfXlsx(file: File, automatic: boolean) {
+  pdfImportError.value = importWizard.value?.importGeneratedFile(file, automatic)
+    ? ''
+    : '下方已有待处理的 Excel 文件或预检，请先完成或清空，再点击“导入财务数据库”。'
+}
+const nav = [
+  { id: 'overview', name: '财务总览', icon: LayoutDashboard, group: '分析' },
+  { id: 'cashflow', name: '收支分析', icon: ChartNoAxesCombined, group: '分析' },
+  { id: 'spending', name: '消费分析', icon: CircleDollarSign, group: '分析' },
+  { id: 'merchants', name: '商户分析', icon: Store, group: '分析' },
+  { id: 'charts', name: '图表工作台', icon: ChartColumnIncreasing, group: '分析' },
+  { id: 'ledger', name: '交易总账', icon: ReceiptText, group: '管理' },
+  { id: 'accounts', name: '账户中心', icon: Landmark, group: '管理' },
+  { id: 'classification', name: '分类与规则', icon: Tags, group: '管理' },
+  { id: 'data', name: '数据中心', icon: Database, group: '管理' },
+  { id: 'settings', name: '设置与同步', icon: Settings2, group: '管理' },
+] as const
+type PageId = (typeof nav)[number]['id']
+const page = ref<PageId>('overview'),
+  navCollapsed = ref(false),
+  mobileNav = ref(false)
+const chartSearch = ref(''),
+  chartGroup = ref('全部'),
+  classifyTab = ref<'pending' | 'rules' | 'categories' | 'links'>('pending')
+const ledgerPage = ref(1),
+  ledgerSort = ref<'date-desc' | 'date-asc' | 'amount-desc' | 'amount-asc'>('date-desc')
+const checked = ref<string[]>([]),
+  drawerTx = ref<Transaction | null>(null),
+  drillLabel = ref('')
+const editNature = ref<Nature>('unknown'),
+  editCategory = ref(''),
+  editNote = ref(''),
+  editError = ref('')
+const correctionField = ref<'amount' | 'balance' | 'bookingDate'>('amount'),
+  correctionValue = ref(''),
+  correctionReason = ref(''),
+  correctionError = ref('')
+const bulkNature = ref<Nature>('expense'),
+  bulkCategory = ref('')
+const ruleField = ref<'summary' | 'counterpartyName' | 'channel' | 'merchantKey'>('merchantKey'),
+  ruleValue = ref(''),
+  ruleNature = ref<Nature>('expense'),
+  ruleCategory = ref(''),
+  rulePriority = ref(20)
+const merchantCategory = ref<Record<string, string>>({}),
+  merchantRemember = ref<Record<string, boolean>>({})
+const coverageAccount = ref(''),
+  coverageFrom = ref(''),
+  coverageTo = ref(''),
+  coverageCurrency = ref('CNY')
+const restoreFile = ref<File | null>(null),
+  restorePlan = ref<Ledger | null>(null),
+  restoreMode = ref<'merge' | 'replace'>('merge'),
+  feedback = ref('')
+const preset = ref('近90日')
+const today = localToday()
+const title = computed(() => nav.find((x) => x.id === page.value)?.name ?? '')
+const subtitle = computed(
+  () =>
+    ({
+      overview: '把每笔流水，变成可解释的财务视角。',
+      cashflow: '分清银行资金流与真实收支。',
+      spending: '从类别、日期与金额分布理解消费。',
+      merchants: '了解消费流向与商户集中度。',
+      charts: '按主题探索完整的分析视图。',
+      ledger: '查询、核对与修正每笔交易。',
+      accounts: '账户映射、余额与覆盖区间。',
+      classification: '保留人工判断，建立可解释规则。',
+      data: '导入、备份与数据质量。',
+      settings: '隐私、主题和跨设备同步。',
+    })[page.value],
+)
+const filteredRows = computed(() =>
+  selected(store.ledger, store.filter).sort((a, b) => {
+    const date = a.tx.bookingDate.localeCompare(b.tx.bookingDate)
+    const amount = moneyDecimal(a.tx.amount).comparedTo(moneyDecimal(b.tx.amount))
+    return ledgerSort.value === 'date-desc'
+      ? -date
+      : ledgerSort.value === 'date-asc'
+        ? date
+        : ledgerSort.value === 'amount-desc'
+          ? -amount
+          : amount
+  }),
+)
+const pagedRows = computed(() => filteredRows.value.slice((ledgerPage.value - 1) * 50, ledgerPage.value * 50))
+const pendingRows = computed(() => {
+  const refunds = new Set(
+    store.ledger.links
+      .filter((l) => l.status === 'confirmed' && l.type === 'refund')
+      .flatMap((l) => l.txIds.slice(1)),
+  )
+  return store.analytics.rows.filter(
+    (x) =>
+      !x.annotation ||
+      x.annotation.nature === 'unknown' ||
+      x.annotation.classificationStatus === 'conflict' ||
+      (x.annotation.nature === 'expense' && !x.annotation.categoryId) ||
+      (x.annotation.nature === 'refund' && !refunds.has(x.tx.txId)) ||
+      x.tx.quality.length,
+  )
+})
+const pendingMerchantGroups = computed(() => {
+  const groups = new Map<string, { key: string; count: number; amount: Decimal; ids: string[] }>()
+  for (const row of pendingRows.value) {
+    if (row.annotation?.manualLocked || moneyDecimal(row.tx.amount).gte(0) ||
+      !['unknown', 'expense', 'fee_or_interest_expense'].includes(row.annotation?.nature ?? 'unknown') ||
+      row.annotation?.categoryId) continue
+    const key = row.annotation?.merchantKey ?? merchantKeyFor(row.tx, store.ledger.accounts)
+    if (!key) continue
+    const current = groups.get(key) ?? { key, count: 0, amount: new Decimal(0), ids: [] }
+    current.count++
+    current.ids.push(row.tx.txId)
+    current.amount = current.amount.plus(moneyDecimal(row.tx.amount).abs())
+    groups.set(key, current)
+  }
+  return [...groups.values()].sort((a, b) => b.count - a.count || b.amount.comparedTo(a.amount))
+})
+const chartGroups = ['全部', ...new Set(chartRegistry.filter((x) => x.priority === 'P0').map((x) => x.group))]
+const visibleCharts = computed(() =>
+  p0Charts.filter(
+    (c) =>
+      (chartGroup.value === '全部' || c.group === chartGroup.value) &&
+      (!chartSearch.value ||
+        `${c.id} ${c.title} ${c.description}`.toLowerCase().includes(chartSearch.value.toLowerCase())),
+  ),
+)
+const drillRows = computed(() => {
+  const label = drillLabel.value
+  if (!label) return []
+  const prefix = /^\d{4}-\d{2}(?:-\d{2})?/.exec(label)?.[0]
+  return store.analytics.rows
+    .filter(({ tx, annotation }) =>
+      prefix
+        ? tx.bookingDate.startsWith(prefix)
+        : tx.counterpartyName === label ||
+          annotation?.merchantKey === label ||
+          categoryName(annotation?.categoryId ?? null, store.ledger.categories) === label ||
+          store.ledger.accounts.find((a) => a.accountId === tx.accountId)?.displayName === label,
+    )
+    .slice(0, 100)
+})
+const categoryOptions = computed(() =>
+  store.ledger.categories.filter(
+    (c) =>
+      !c.archived &&
+      c.kind ===
+        (editNature.value === 'income' || editNature.value === 'investment_gain' ? 'income' : 'expense'),
+  ),
+)
+const rulePreview = computed(
+  () =>
+    store.ledger.transactions.filter((tx) => {
+      const field = ruleField.value
+      const text = field === 'merchantKey'
+        ? merchantKeyFor(tx, store.ledger.accounts) ?? ''
+        : tx[field].toLowerCase()
+      const target = field === 'merchantKey'
+        ? normalizeMerchantRule(ruleValue.value) ?? ''
+        : ruleValue.value.trim().toLowerCase()
+      return (
+        target &&
+        (field === 'merchantKey' ? text === target : text.includes(target)) &&
+        !store.ledger.annotations.find((a) => a.txId === tx.txId)?.manualLocked
+      )
+    }).length,
+)
+watch(
+  () => store.filter,
+  () => {
+    ledgerPage.value = 1
+  },
+  { deep: true },
+)
+watch(page, () => {
+  mobileNav.value = false
+  feedback.value = ''
+})
+onMounted(() => {
+  document.documentElement.dataset.theme = store.ledger.settings.theme
+  void store.restoreCloudSession()
+})
+watch(
+  () => store.ledger.settings.theme,
+  (value) => {
+    document.documentElement.dataset.theme = value
+  },
+)
+function amount(v: Parameters<typeof formatAmount>[0], currency = store.filter.currency) {
+  return formatAmount(v, currency, store.ledger.settings.privacy)
+}
+function setPreset(value: string) {
+  preset.value = value
+  const date = new Date(`${today}T00:00:00Z`)
+  const weekday = date.getUTCDay()
+  const previousMonth = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() - 1, 1))
+    .toISOString()
+    .slice(0, 7)
+  const previousYear = String(date.getUTCFullYear() - 1)
+  const from: Record<string, string> = {
+    今日: today,
+    本周: addDays(today, -(weekday === 0 ? 6 : weekday - 1)),
+    本月: today.slice(0, 7) + '-01',
+    上月: previousMonth + '-01',
+    近7日: addDays(today, -6),
+    近30日: addDays(today, -29),
+    近90日: addDays(today, -89),
+    本季度: `${date.getUTCFullYear()}-${String(Math.floor(date.getUTCMonth() / 3) * 3 + 1).padStart(2, '0')}-01`,
+    本年: today.slice(0, 4) + '-01-01',
+    上年: previousYear + '-01-01',
+    全部: '',
+  }
+  store.filter.from = from[value] ?? ''
+  store.filter.to =
+    value === '全部'
+      ? ''
+      : value === '上月'
+        ? addDays(today.slice(0, 7) + '-01', -1)
+        : value === '上年'
+          ? previousYear + '-12-31'
+          : today
+}
+function clearFilters() {
+  store.filter = {
+    from: '',
+    to: '',
+    accountIds: [],
+    currency: store.ledger.settings.currency,
+    nature: '',
+    categoryId: '',
+    merchant: '',
+    search: '',
+  }
+  preset.value = '全部'
+}
+function openTx(tx: Transaction) {
+  drawerTx.value = tx
+  const a = store.ledger.annotations.find((x) => x.txId === tx.txId)
+  editNature.value = a?.nature ?? 'unknown'
+  editCategory.value = a?.categoryId ?? ''
+  editNote.value = a?.userNote ?? ''
+  editError.value = ''
+  correctionValue.value = ''
+  correctionReason.value = ''
+  correctionError.value = ''
+}
+async function saveCorrection() {
+  if (!drawerTx.value) return
+  try {
+    await store.correctTransaction(
+      drawerTx.value.txId,
+      correctionField.value,
+      correctionValue.value,
+      correctionReason.value,
+    )
+    correctionError.value = '更正已记录'
+    correctionValue.value = ''
+    correctionReason.value = ''
+  } catch (e) {
+    correctionError.value = e instanceof Error ? e.message : '更正失败'
+  }
+}
+async function saveTx() {
+  if (!drawerTx.value) return
+  try {
+    await store.updateAnnotation(drawerTx.value.txId, {
+      nature: editNature.value,
+      categoryId: editCategory.value || null,
+      userNote: editNote.value,
+    })
+    feedback.value = '交易分类与备注已保存'
+    drawerTx.value = null
+  } catch (e) {
+    editError.value = e instanceof Error ? e.message : '保存失败'
+  }
+}
+async function applyBulk() {
+  if (!checked.value.length) return
+  await store.bulkClassify(checked.value, bulkNature.value, bulkCategory.value || null)
+  feedback.value = `已确认 ${checked.value.length} 笔交易`
+  checked.value = []
+}
+async function saveRule() {
+  if (!ruleValue.value.trim()) return
+  try {
+    if (ruleField.value === 'merchantKey' && (!ruleCategory.value || ruleNature.value !== 'expense'))
+      throw new Error('标准化商户规则必须选择一项支出类别')
+    await store.addRule({
+      enabled: true,
+      priority: rulePriority.value,
+      field: ruleField.value,
+      operator: ruleField.value === 'merchantKey' ? 'exact' : 'includes',
+      value: ruleValue.value.trim(),
+      nature: ruleNature.value,
+      categoryId: ruleCategory.value || null,
+    })
+    feedback.value = `规则已保存，预计可影响 ${rulePreview.value} 笔未锁定记录。点击“应用规则”后生效。`
+    ruleValue.value = ''
+  } catch (error) {
+    feedback.value = error instanceof Error ? error.message : '规则保存失败'
+  }
+}
+async function confirmMerchant(key: string) {
+  try {
+    const ids = pendingMerchantGroups.value.find((group) => group.key === key)?.ids ?? []
+    const count = await store.confirmMerchantGroup(key, merchantCategory.value[key], merchantRemember.value[key] !== false, ids)
+    feedback.value = `已确认 ${count} 笔同商户支出${merchantRemember.value[key] === false ? '' : '，以后导入时沿用此规则'}`
+  } catch (error) {
+    feedback.value = error instanceof Error ? error.message : '同商户确认失败'
+  }
+}
+async function addCoverage() {
+  if (
+    !coverageAccount.value ||
+    !coverageFrom.value ||
+    !coverageTo.value ||
+    coverageFrom.value > coverageTo.value
+  ) {
+    feedback.value = '请填写有效的账户与起止日期'
+    return
+  }
+  store.ledger.coverage.push({
+    coverageId: crypto.randomUUID(),
+    accountId: coverageAccount.value,
+    currency: coverageCurrency.value,
+    startDate: coverageFrom.value,
+    endDate: coverageTo.value,
+    confirmed: true,
+    source: '用户确认账单查询范围',
+  })
+  await store.persist()
+  feedback.value = '覆盖区间已记录'
+}
+function changeTheme() {
+  store.ledger.settings.theme = store.ledger.settings.theme === 'light' ? 'dark' : 'light'
+  store.persist()
+}
+function changePrivacy() {
+  store.ledger.settings.privacy = !store.ledger.settings.privacy
+  store.persist()
+}
+function exportBackup() {
+  if (store.mode === 'demo') {
+    feedback.value = '演示模式不导出真实备份'
+    return
+  }
+  downloadBlob(backupBlob(store.ledger), `finance-backup-${today}.json`)
+}
+async function previewRestore(event: Event) {
+  const file = (event.target as HTMLInputElement).files?.[0]
+  if (!file) return
+  restoreFile.value = file
+  try {
+    if (file.size > 50 * 1024 * 1024) throw new Error('备份文件超过 50 MB，无法在浏览器安全预检')
+    restorePlan.value = validateBackup(JSON.parse(await file.text()))
+    feedback.value = `备份预检通过：${restorePlan.value.transactions.length} 笔、${restorePlan.value.accounts.length} 个账户。选择合并或替换后再确认。`
+  } catch (e) {
+    restorePlan.value = null
+    feedback.value = e instanceof Error ? e.message : '备份格式错误'
+  }
+}
+async function applyRestore() {
+  if (!restorePlan.value || store.mode !== 'local') return
+  try {
+    const next = JSON.parse(JSON.stringify(store.ledger)) as Ledger
+    if (restoreMode.value === 'replace') {
+      if (!confirm(`将替换当前本地账本 ${next.transactions.length} 笔交易。请确认已备份。`)) return
+      await store.setLedger(restorePlan.value)
+    } else {
+      const incoming = restorePlan.value
+      const existingAccounts = new Map(next.accounts.map((account) => [account.accountId, account]))
+      const existingTransactions = new Map(next.transactions.map((tx) => [tx.txId, tx]))
+      for (const account of incoming.accounts) {
+        const existing = existingAccounts.get(account.accountId)
+        if (
+          existing &&
+          (existing.bankName !== account.bankName ||
+            existing.sourceAccountKeys.join('|') !== account.sourceAccountKeys.join('|'))
+        )
+          throw new Error(`账户 ${account.accountId} 的同 ID 内容不一致，请检查后选择替换或使用其他备份`)
+      }
+      for (const tx of incoming.transactions) {
+        const existing = existingTransactions.get(tx.txId)
+        if (existing && (existing.fingerprint !== tx.fingerprint || existing.accountId !== tx.accountId))
+          throw new Error(`交易 ${tx.txId} 的同 ID 内容不一致，已停止合并`)
+      }
+      const merge = <T extends object>(key: keyof Ledger, id: keyof T) => {
+        const target = next[key] as T[]
+        const sources = incoming[key] as T[]
+        const ids = new Set(target.map((item) => String(item[id])))
+        target.push(...sources.filter((item) => !ids.has(String(item[id]))))
+      }
+      merge<Account>('accounts', 'accountId')
+      merge<Transaction>('transactions', 'txId')
+      merge<Annotation>('annotations', 'txId')
+      merge<Category>('categories', 'categoryId')
+      merge<Rule>('rules', 'ruleId')
+      merge<Link>('links', 'linkId')
+      merge<Batch>('batches', 'batchId')
+      merge<Coverage>('coverage', 'coverageId')
+      merge<Correction>('corrections', 'correctionId')
+      await store.setLedger(validateBackup(next))
+    }
+    restorePlan.value = null
+    restoreFile.value = null
+    feedback.value = '备份已恢复，图表已更新'
+  } catch (error) {
+    feedback.value = error instanceof Error ? error.message : '备份恢复失败，原账本未更改'
+  }
+}
+async function removeBatch(id: string) {
+  if (store.mode === 'demo') {
+    feedback.value = '演示账本不能撤销批次'
+    return
+  }
+  const batch = store.ledger.batches.find((b) => b.batchId === id)
+  if (!batch) return
+  if (
+    !confirm(`撤销批次 ${id.slice(0, 8)}，可能删除仅属于此批次的 ${batch.count} 笔交易及其分类。请先备份。`)
+  )
+    return
+  try {
+    await store.removeBatch(id)
+    feedback.value = '批次已撤销'
+  } catch (error) {
+    feedback.value = error instanceof Error ? error.message : '撤销失败'
+  }
+}
+async function exportXlsx() {
+  const blob = await exportStandardXlsx(
+    filteredRows.value.map((x) => x.tx),
+    store.ledger.accounts,
+  )
+  downloadBlob(blob, `finance-transactions-${today}.xlsx`)
+}
+function chartPoint(label: string) {
+  drillLabel.value = label
+}
+function openMerchant(name: string) {
+  store.filter.merchant = name
+  page.value = 'ledger'
+}
+async function applyRulesAndNotify() {
+  try {
+    await store.applyRules()
+    feedback.value = '规则已应用，已锁定记录未被覆盖'
+  } catch (error) {
+    feedback.value = error instanceof Error ? error.message : '规则应用失败'
+  }
+}
+function openDrillTransaction(tx: Transaction) {
+  drillLabel.value = ''
+  openTx(tx)
+}
+</script>
+
+<template>
+  <div class="app-shell">
+    <aside class="sidebar" :class="{ collapsed: navCollapsed, mobile: mobileNav }">
+      <div class="brand">
+        <img
+          class="brand-mark"
+          src="/brand-mark.webp?v=2"
+          alt="财务分析中心"
+          width="40"
+          height="40"
+          decoding="async"
+          fetchpriority="high"
+        />
+        <div v-if="!navCollapsed" class="brand-copy">
+          <strong>财务分析中心</strong><small>PERSONAL FINANCE</small>
+        </div>
+      </div>
+      <div class="workspace-chip">
+        <span class="workspace-dot"></span
+        ><span v-if="!navCollapsed">{{
+          store.mode === 'demo' ? '虚构演示账本' : store.mode === 'local' ? '本地私人账本' : 'Firebase 云账本'
+        }}</span>
+      </div>
+      <nav aria-label="主导航">
+        <template v-for="group in ['分析', '管理']" :key="group"
+          ><div v-if="!navCollapsed" class="nav-group">{{ group }}</div>
+          <button
+            v-for="item in nav.filter((x) => x.group === group)"
+            :key="item.id"
+            type="button"
+            :class="['nav-item', { active: page === item.id }]"
+            :title="item.name"
+            @click="page = item.id"
+          >
+            <component :is="item.icon" :size="19" :stroke-width="1.8" /><span v-if="!navCollapsed">{{
+              item.name
+            }}</span>
+          </button></template
+        >
+      </nav>
+      <div class="sidebar-foot">
+        <button class="collapse-button" type="button" @click="navCollapsed = !navCollapsed">
+          <PanelLeftOpen v-if="navCollapsed" :size="18" /><PanelLeftClose v-else :size="18" /><span
+            v-if="!navCollapsed"
+            >收起侧栏</span
+          >
+        </button>
+        <div v-if="!navCollapsed" class="sidebar-note">数据留在当前模式的独立账本中</div>
+      </div>
+    </aside>
+    <div class="main-shell">
+      <header class="topbar">
+        <button
+          class="mobile-menu icon-button"
+          type="button"
+          aria-label="打开导航"
+          @click="mobileNav = !mobileNav"
+        >
+          <ListFilter :size="20" />
+        </button>
+        <div class="topbar-location">
+          <span class="breadcrumb">工作台 / {{ title }}</span
+          ><span class="topbar-date">{{ today }}</span>
+        </div>
+        <div class="topbar-actions">
+          <span class="mode-pill" :class="store.mode">{{
+            store.mode === 'demo' ? '演示模式' : store.mode === 'local' ? '仅本地' : '云同步'
+          }}</span><button
+            class="icon-button"
+            type="button"
+            :title="store.ledger.settings.privacy ? '关闭隐私模式' : '开启隐私模式'"
+            @click="changePrivacy"
+          >
+            <Shield :size="18" /></button
+          ><button class="icon-button" type="button" title="切换主题" @click="changeTheme">
+            <Sun v-if="store.ledger.settings.theme === 'dark'" :size="18" /><Moon v-else :size="18" />
+          </button>
+        </div>
+      </header>
+      <main class="main-content">
+        <div class="page-title">
+          <div>
+            <span class="eyebrow">PERSONAL FINANCE / {{ title }}</span>
+            <h1>{{ title }}</h1>
+            <p>{{ subtitle }}</p>
+          </div>
+          <div class="title-actions">
+            <button class="ghost" type="button" @click="page = 'data'"><Upload :size="17" />导入流水</button
+            ><button class="primary" type="button" @click="page = 'charts'">
+              <ChartColumnIncreasing :size="17" />探索图表
+            </button>
+          </div>
+        </div>
+        <section class="filter-panel">
+          <div class="filter-top">
+            <div class="filter-title"><ListFilter :size="17" /> 全局筛选 <span>所有图表与明细共用</span></div>
+            <button class="text-button" type="button" @click="clearFilters">
+              <RotateCcw :size="14" /> 清除筛选
+            </button>
+          </div>
+          <div class="filter-grid">
+            <label
+              >时间范围<select v-model="preset" @change="setPreset(preset)">
+                <option
+                  v-for="p in [
+                    '今日',
+                    '本周',
+                    '本月',
+                    '上月',
+                    '近7日',
+                    '近30日',
+                    '近90日',
+                    '本季度',
+                    '本年',
+                    '上年',
+                    '全部',
+                    '自定义',
+                  ]"
+                  :key="p"
+                >
+                  {{ p }}
+                </option>
+              </select></label
+            ><label
+              >起始日期<input v-model="store.filter.from" type="date" @change="preset = '自定义'" /></label
+            ><label>结束日期<input v-model="store.filter.to" type="date" @change="preset = '自定义'" /></label
+            ><label
+              >币种<select v-model="store.filter.currency">
+                <option
+                  v-for="c in [...new Set(['CNY', ...store.ledger.transactions.map((t) => t.currency)])]"
+                  :key="c"
+                >
+                  {{ c }}
+                </option>
+              </select></label
+            >
+            <div class="account-filter">
+              <span>账户</span>
+              <details>
+                <summary>
+                  {{
+                    store.filter.accountIds.length
+                      ? `已选 ${store.filter.accountIds.length} 个账户`
+                      : '全部账户'
+                  }}
+                </summary>
+                <div class="account-filter-options">
+                  <label v-for="a in store.ledger.accounts" :key="a.accountId"
+                    ><input v-model="store.filter.accountIds" type="checkbox" :value="a.accountId" />{{
+                      a.displayName
+                    }}</label
+                  >
+                </div>
+              </details>
+            </div>
+          </div>
+        </section>
+        <div v-if="feedback" class="notice feedback" role="status">
+          {{ feedback }} <button type="button" aria-label="关闭提示" @click="feedback = ''">×</button>
+        </div>
+        <template v-if="page === 'overview'"
+          ><div class="kpi-grid">
+            <div class="kpi-card featured">
+              <span>真实收入</span><strong>{{ amount(store.analytics.income) }}</strong
+              ><small>不含借款、互转与资产本金</small>
+            </div>
+            <div class="kpi-card">
+              <span>消费总额</span><strong>{{ amount(store.analytics.gross) }}</strong
+              ><small>{{ store.analytics.expenseCount }} 笔确认消费</small>
+            </div>
+            <div class="kpi-card">
+              <span>净消费</span><strong>{{ amount(store.analytics.netExpense) }}</strong
+              ><small>已减退款 {{ amount(store.analytics.refund) }}</small>
+            </div>
+            <div class="kpi-card">
+              <span>真实结余</span><strong>{{ amount(store.analytics.surplus) }}</strong
+              ><small>收入 − 净消费</small>
+            </div>
+            <div class="kpi-card">
+              <span>净日均消费</span
+              ><strong>{{
+                store.analytics.dailyAverage ? amount(store.analytics.dailyAverage) : 'N/A'
+              }}</strong
+              ><small>{{ store.analytics.confirmedDays }} 个确认覆盖日</small>
+            </div>
+            <div class="kpi-card alert">
+              <span>待确认性质</span><strong>{{ store.analytics.unknownCount }} 笔</strong
+              ><small>待确认流出 {{ amount(store.analytics.unknownOutflow) }}</small>
+            </div>
+          </div>
+          <div class="section-heading dashboard-heading">
+            <div>
+              <span class="eyebrow">OVERVIEW</span>
+              <h2>关键趋势</h2>
+            </div>
+            <button class="text-button" type="button" @click="page = 'charts'">
+              查看全部 {{ p0Charts.length }} 张 P0 视图 →
+            </button>
+          </div>
+          <div class="charts-grid">
+            <ChartCard
+              v-for="id in ['C01', 'C06', 'C13', 'C35']"
+              :id="id"
+              :key="id"
+              :analytics="store.analytics"
+              :ledger="store.ledger"
+              :filter="store.filter"
+              :privacy="store.ledger.settings.privacy"
+              @point="chartPoint"
+            />
+          </div>
+          <div class="dashboard-bottom">
+            <section class="panel">
+              <div class="section-heading">
+                <div>
+                  <span class="eyebrow">RECENT ACTIVITY</span>
+                  <h2>最近交易</h2>
+                </div>
+                <button class="text-button" type="button" @click="page = 'ledger'">查看总账 →</button>
+              </div>
+              <div class="mini-list">
+                <button
+                  v-for="row in filteredRows.slice(0, 6)"
+                  :key="row.tx.txId"
+                  type="button"
+                  @click="openTx(row.tx)"
+                >
+                  <span class="mini-icon">{{ row.tx.counterpartyName.slice(0, 1) || '账' }}</span><span
+                    class="mini-main"
+                    ><strong>{{
+                      store.ledger.settings.privacy
+                        ? '••••'
+                        : row.tx.counterpartyName || row.tx.summary || '未命名交易'
+                    }}</strong
+                    ><small
+                      >{{ row.tx.bookingDate }} ·
+                      {{ categoryName(row.annotation?.categoryId ?? null, store.ledger.categories) }}</small
+                    ></span
+                  ><span
+                    class="mini-amount"
+                    :class="moneyDecimal(row.tx.amount).gte(0) ? 'positive' : 'negative'"
+                    >{{ amount(row.tx.amount, row.tx.currency) }}</span
+                  >
+                </button>
+                <div v-if="!filteredRows.length" class="empty-small">
+                  当前范围没有交易。可切换日期或导入流水。
+                </div>
+              </div>
+            </section>
+            <section class="panel action-panel">
+              <div class="section-heading">
+                <div>
+                  <span class="eyebrow">NEXT STEPS</span>
+                  <h2>需要处理</h2>
+                </div>
+              </div>
+              <div class="action-item">
+                <div class="action-number">{{ store.analytics.pendingCount }}</div>
+                <div>
+                  <strong>待分类支出</strong>
+                  <p>{{ amount(store.analytics.unknownOutflow) }} 待确认用途，不计入已分类消费。</p>
+                </div>
+                <button class="text-button" type="button" @click="page = 'classification'">去处理 →</button>
+              </div>
+              <div class="action-item">
+                <div class="action-number">{{ store.ledger.coverage.filter((x) => x.confirmed).length }}</div>
+                <div>
+                  <strong>覆盖区间</strong>
+                  <p>登记完整账单范围，可区分零消费与缺失。</p>
+                </div>
+                <button class="text-button" type="button" @click="page = 'accounts'">管理 →</button>
+              </div>
+              <div class="action-item">
+                <div class="action-number">{{ store.ledger.batches.length }}</div>
+                <div>
+                  <strong>导入批次</strong>
+                  <p>追踪数据来源、备份与恢复。</p>
+                </div>
+                <button class="text-button" type="button" @click="page = 'data'">查看 →</button>
+              </div>
+            </section>
+          </div></template
+        >
+        <template v-else-if="page === 'cashflow'"
+          ><div class="metric-ribbon">
+            <span
+              >资金流入 <b>{{ amount(store.analytics.inflow) }}</b></span
+            ><span
+              >资金流出 <b>{{ amount(store.analytics.outflow) }}</b></span
+            ><span
+              >净资金流 <b>{{ amount(store.analytics.netFlow) }}</b></span
+            ><span
+              >真实结余 <b>{{ amount(store.analytics.surplus) }}</b></span
+            >
+          </div>
+          <div class="charts-grid">
+            <ChartCard
+              v-for="id in ['C02', 'C03', 'C04', 'C05', 'C07', 'C08', 'C10', 'C11', 'C12', 'C50']"
+              :id="id"
+              :key="id"
+              :analytics="store.analytics"
+              :ledger="store.ledger"
+              :filter="store.filter"
+              :privacy="store.ledger.settings.privacy"
+              @point="chartPoint"
+            /></div
+        ></template>
+        <template v-else-if="page === 'spending'"
+          ><div class="metric-ribbon">
+            <span>待分类 <b>{{ amount(store.analytics.unknownOutflow) }} · {{ store.analytics.pendingCount }} 笔</b></span>
+            <span
+              >消费总额 <b>{{ amount(store.analytics.gross) }}</b></span
+            ><span
+              >退款 <b>{{ amount(store.analytics.refund) }}</b></span
+            ><span
+              >中位单笔 <b>{{ store.analytics.median ? amount(store.analytics.median) : 'N/A' }}</b></span
+            ><span
+              >平均客单
+              <b>{{ store.analytics.averageTicket ? amount(store.analytics.averageTicket) : 'N/A' }}</b></span
+            >
+          </div>
+          <div class="charts-grid">
+            <ChartCard
+              v-for="id in [
+                'C13',
+                'C14',
+                'C15',
+                'C16',
+                'C18',
+                'C19',
+                'C20',
+                'C21',
+                'C22',
+                'C23',
+                'C25',
+                'C26',
+                'C29',
+              ]"
+              :id="id"
+              :key="id"
+              :analytics="store.analytics"
+              :ledger="store.ledger"
+              :filter="store.filter"
+              :privacy="store.ledger.settings.privacy"
+              @point="chartPoint"
+            /></div
+        ></template>
+        <template v-else-if="page === 'merchants'"
+          ><div class="metric-ribbon">
+            <span
+              >已识别商户 <b>{{ store.analytics.merchants.size }}</b></span
+            ><span
+              >消费笔数 <b>{{ store.analytics.expenseCount }}</b></span
+            ><span
+              >平均客单
+              <b>{{ store.analytics.averageTicket ? amount(store.analytics.averageTicket) : 'N/A' }}</b></span
+            >
+          </div>
+          <div class="charts-grid">
+            <ChartCard
+              v-for="id in ['C30', 'C31', 'C33']"
+              :id="id"
+              :key="id"
+              :analytics="store.analytics"
+              :ledger="store.ledger"
+              :filter="store.filter"
+              :privacy="store.ledger.settings.privacy"
+              @point="chartPoint"
+            />
+          </div>
+          <section class="panel">
+            <div class="section-heading"><h2>商户明细</h2></div>
+            <div class="table-scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>商户</th>
+                    <th>金额</th>
+                    <th>笔数</th>
+                    <th>平均客单</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr
+                    v-for="[name, item] in [...store.analytics.merchants].sort((a, b) =>
+                      b[1].amount.comparedTo(a[1].amount),
+                    )"
+                    :key="name"
+                  >
+                    <td>{{ store.ledger.settings.privacy ? '••••' : name }}</td>
+                    <td>{{ amount(item.amount) }}</td>
+                    <td>{{ item.count }}</td>
+                    <td>{{ amount(item.amount.div(item.count)) }}</td>
+                    <td>
+                      <button class="text-button" type="button" @click="openMerchant(name)">查看交易</button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section></template
+        >
+        <template v-else-if="page === 'charts'"
+          ><section class="panel chart-catalog">
+            <div class="section-heading">
+              <div>
+                <span class="eyebrow">ANALYTICS LIBRARY</span>
+                <h2>图表目录</h2>
+                <p>
+                  {{ visibleCharts.length }} / {{ p0Charts.length }} 张 P0 视图 · 金额统一按
+                  {{ store.filter.currency }} 计算
+                </p>
+              </div>
+            </div>
+            <div class="catalog-toolbar">
+              <label class="search-field"
+                ><Search :size="17" /><input v-model="chartSearch" placeholder="搜索图表 ID、标题或说明"
+              /></label>
+              <div class="chip-row">
+                <button
+                  v-for="g in chartGroups"
+                  :key="g"
+                  class="chip"
+                  :class="{ active: chartGroup === g }"
+                  type="button"
+                  @click="chartGroup = g"
+                >
+                  {{ g }}
+                </button>
+              </div>
+            </div>
+          </section>
+          <div class="charts-grid">
+            <ChartCard
+              v-for="chart in visibleCharts"
+              :id="chart.id"
+              :key="chart.id"
+              :analytics="store.analytics"
+              :ledger="store.ledger"
+              :filter="store.filter"
+              :privacy="store.ledger.settings.privacy"
+              @point="chartPoint"
+            /></div
+        ></template>
+        <template v-else-if="page === 'ledger'"
+          ><section class="panel">
+            <div class="section-heading">
+              <div>
+                <span class="eyebrow">TRANSACTION LEDGER</span>
+                <h2>
+                  交易明细 <span class="count">{{ filteredRows.length }}</span>
+                </h2>
+                <p>性质未知的流水不会自动当作收入或消费。</p>
+              </div>
+              <div class="button-row">
+                <button
+                  class="ghost"
+                  type="button"
+                  :disabled="store.ledger.settings.privacy"
+                  @click="downloadBlob(exportCsv(filteredRows.map((x) => x.tx)), `finance-${today}.csv`)"
+                >
+                  <Download :size="16" />CSV</button
+                ><button
+                  class="ghost"
+                  type="button"
+                  :disabled="store.ledger.settings.privacy"
+                  @click="exportXlsx"
+                >
+                  <Download :size="16" />XLSX
+                </button>
+              </div>
+            </div>
+            <div class="ledger-toolbar">
+              <label class="search-field"
+                ><Search :size="17" /><input
+                  v-model="store.filter.search"
+                  placeholder="搜索摘要、对手或备注" /></label
+              ><select v-model="store.filter.nature" aria-label="筛选交易性质">
+                <option value="">全部性质</option>
+                <option
+                  v-for="n in [
+                    'expense',
+                    'income',
+                    'internal_transfer',
+                    'refund',
+                    'asset_purchase',
+                    'asset_redemption',
+                    'investment_gain',
+                    'debt_inflow',
+                    'debt_principal_payment',
+                    'credit_card_payment',
+                    'fee_or_interest_expense',
+                    'adjustment',
+                    'unknown',
+                  ]"
+                  :key="n"
+                >
+                  {{ n }}
+                </option></select
+              ><select v-model="store.filter.categoryId" aria-label="筛选分类">
+                <option value="">全部分类</option>
+                <option v-for="c in store.ledger.categories" :key="c.categoryId" :value="c.categoryId">
+                  {{ c.name }}
+                </option></select
+              ><select v-model="ledgerSort" aria-label="排序">
+                <option value="date-desc">日期最新</option>
+                <option value="date-asc">日期最早</option>
+                <option value="amount-desc">金额最大</option>
+                <option value="amount-asc">金额最小</option>
+              </select>
+            </div>
+            <div v-if="checked.length" class="bulk-bar">
+              <span>已选择 {{ checked.length }} 笔</span
+              ><select v-model="bulkNature" aria-label="批量交易性质">
+                <option
+                  v-for="n in [
+                    'expense',
+                    'income',
+                    'internal_transfer',
+                    'refund',
+                    'asset_purchase',
+                    'credit_card_payment',
+                    'fee_or_interest_expense',
+                    'unknown',
+                  ]"
+                  :key="n"
+                >
+                  {{ n }}
+                </option></select
+              ><select v-model="bulkCategory" aria-label="批量类别">
+                <option value="">无类别</option>
+                <option v-for="c in store.ledger.categories" :key="c.categoryId" :value="c.categoryId">
+                  {{ c.name }}
+                </option></select
+              ><button class="primary" type="button" @click="applyBulk">确认批量分类</button>
+            </div>
+            <div class="table-scroll">
+              <table class="ledger-table">
+                <thead>
+                  <tr>
+                    <th>选择</th>
+                    <th>日期 / 时间</th>
+                    <th>账户</th>
+                    <th>摘要 / 对手</th>
+                    <th>性质 / 类别</th>
+                    <th>金额</th>
+                    <th>余额</th>
+                    <th>核对</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="row in pagedRows" :key="row.tx.txId" @click="openTx(row.tx)">
+                    <td @click.stop>
+                      <input
+                        v-model="checked"
+                        type="checkbox"
+                        :value="row.tx.txId"
+                        :aria-label="`选择 ${row.tx.bookingDate} 交易`"
+                      />
+                    </td>
+                    <td>
+                      {{ row.tx.bookingDate }}<small>{{ row.tx.transactionTime || '时间未知' }}</small>
+                    </td>
+                    <td>
+                      {{ store.ledger.accounts.find((a) => a.accountId === row.tx.accountId)?.displayName }}
+                    </td>
+                    <td>
+                      <strong>{{
+                        store.ledger.settings.privacy ? '••••' : row.tx.summary || '—'
+                      }}</strong><small>{{
+                        store.ledger.settings.privacy ? '••••' : row.tx.counterpartyName || '对手未知'
+                      }}</small>
+                    </td>
+                    <td>
+                      <span class="nature-badge" :class="row.annotation?.nature">{{
+                        row.annotation?.nature || 'unknown'
+                      }}</span><small>{{
+                        categoryName(row.annotation?.categoryId ?? null, store.ledger.categories)
+                      }}</small>
+                    </td>
+                    <td class="numeric" :class="moneyDecimal(row.tx.amount).gte(0) ? 'positive' : 'negative'">
+                      {{ amount(row.tx.amount, row.tx.currency) }}
+                    </td>
+                    <td class="numeric">
+                      {{ row.tx.balance ? amount(row.tx.balance, row.tx.currency) : '—' }}
+                    </td>
+                    <td>{{ row.tx.quality.length ? '待核对' : '—' }}</td>
+                  </tr>
+                </tbody>
+              </table>
+              <div v-if="!filteredRows.length" class="empty-small">没有符合筛选条件的交易。</div>
+            </div>
+            <div class="pagination">
+              <span
+                >第 {{ ledgerPage }} / {{ Math.max(1, Math.ceil(filteredRows.length / 50)) }} 页，每页 50
+                笔</span
+              ><button class="ghost" type="button" :disabled="ledgerPage <= 1" @click="ledgerPage--">
+                上一页</button
+              ><button
+                class="ghost"
+                type="button"
+                :disabled="ledgerPage * 50 >= filteredRows.length"
+                @click="ledgerPage++"
+              >
+                下一页
+              </button>
+            </div>
+          </section></template
+        >
+        <template v-else-if="page === 'accounts'"
+          ><div class="account-grid">
+            <section
+              v-for="balance in store.analytics.balances"
+              :key="balance.account.accountId"
+              class="panel account-card"
+            >
+              <span class="eyebrow">{{ balance.account.bankName }}</span>
+              <h3>{{ balance.account.displayName }}</h3>
+              <strong>{{ balance.value ? amount(balance.value) : '余额不确定' }}</strong>
+              <p>
+                {{
+                  balance.date
+                    ? `截至 ${balance.date}${balance.ambiguous ? ' · 同日顺序不明' : ''}`
+                    : '没有余额记录'
+                }}
+              </p>
+              <span class="status-pill">{{ balance.account.active ? '使用中' : '已停用' }}</span>
+            </section>
+          </div>
+          <div class="charts-grid">
+            <ChartCard
+              v-for="id in ['C35', 'C36', 'C37', 'C38', 'C39', 'C40', 'C49']"
+              :id="id"
+              :key="id"
+              :analytics="store.analytics"
+              :ledger="store.ledger"
+              :filter="store.filter"
+              :privacy="store.ledger.settings.privacy"
+              @point="chartPoint"
+            />
+          </div>
+          <section class="panel">
+            <div class="section-heading">
+              <div>
+                <span class="eyebrow">DATA COVERAGE</span>
+                <h2>登记账单覆盖</h2>
+                <p>仅在确认查询起止日期后，空白日才可视为零消费。</p>
+              </div>
+            </div>
+            <div class="form-grid">
+              <label
+                >账户<select v-model="coverageAccount">
+                  <option value="">选择账户</option>
+                  <option v-for="a in store.ledger.accounts" :key="a.accountId" :value="a.accountId">
+                    {{ a.displayName }}
+                  </option>
+                </select></label
+              ><label
+                >币种<select v-model="coverageCurrency">
+                  <option>CNY</option>
+                  <option>USD</option>
+                  <option>HKD</option>
+                  <option>EUR</option>
+                  <option>JPY</option>
+                </select></label
+              ><label>开始<input v-model="coverageFrom" type="date" /></label
+              ><label>结束<input v-model="coverageTo" type="date" /></label
+              ><button class="primary" type="button" @click="addCoverage">确认覆盖区间</button>
+            </div>
+            <div class="coverage-list">
+              <div v-for="c in store.ledger.coverage" :key="c.coverageId">
+                <strong
+                  >{{ store.ledger.accounts.find((a) => a.accountId === c.accountId)?.displayName }} ·
+                  {{ c.currency }}</strong
+                ><span>{{ c.startDate }} → {{ c.endDate }}</span
+                ><small>{{ c.source }}</small>
+              </div>
+            </div>
+          </section></template
+        >
+        <template v-else-if="page === 'classification'"
+          ><section class="panel">
+            <div class="section-heading">
+              <div>
+                <span class="eyebrow">CLASSIFICATION STUDIO</span>
+                <h2>分类与规则中心</h2>
+                <p>人工确认始终优先于自动规则。</p>
+              </div>
+            </div>
+            <div class="tab-row">
+              <button
+                v-for="tab in [
+                  { id: 'pending', name: '待核对' },
+                  { id: 'rules', name: '规则' },
+                  { id: 'categories', name: '类别字典' },
+                  { id: 'links', name: '关联' },
+                ]"
+                :key="tab.id"
+                :class="{ active: classifyTab === tab.id }"
+                type="button"
+                @click="classifyTab = tab.id as typeof classifyTab"
+              >
+                {{ tab.name }}
+              </button>
+            </div>
+            <div v-if="classifyTab === 'pending'">
+              <div class="stat-strip">
+                <span>待分类流出 <b>{{ amount(store.analytics.unknownOutflow) }}</b></span>
+                <span>待分类笔数 <b>{{ store.analytics.pendingCount }}</b></span>
+                <span
+                  >待处理 <b>{{ pendingRows.length }}</b></span
+                ><span
+                  >规则建议
+                  <b>{{
+                    store.analytics.rows.filter((x) => x.annotation?.classificationStatus === 'rule').length
+                  }}</b></span
+                ><span
+                  >人工确认
+                  <b>{{
+                    store.analytics.rows.filter((x) => x.annotation?.classificationStatus === 'manual').length
+                  }}</b></span
+                >
+              </div>
+              <div v-if="pendingMerchantGroups.length" class="merchant-confirm-list">
+                <h3>同一商户批量确认</h3>
+                <p class="muted">仅按已识别的商户名称归组；支付机构名称和不明确的交易不会自动套用。</p>
+                <div v-for="group in pendingMerchantGroups" :key="group.key" class="merchant-confirm-row">
+                  <div><strong>{{ store.ledger.settings.privacy ? '••••' : group.key }}</strong><small>{{ group.count }} 笔 · {{ amount(group.amount) }}</small></div>
+                  <select v-model="merchantCategory[group.key]" :aria-label="`选择 ${group.key} 的类别`">
+                    <option value="">选择支出类别</option>
+                    <option v-for="category in store.ledger.categories.filter((item) => !item.archived && item.kind === 'expense' && ['meals','drinks','snacks','ecommerce','transport','life','other'].includes(item.categoryId))" :key="category.categoryId" :value="category.categoryId">{{ category.name }}</option>
+                  </select>
+                  <label class="checkbox"><input type="checkbox" :checked="merchantRemember[group.key] !== false" @change="merchantRemember[group.key] = ($event.target as HTMLInputElement).checked" />以后同商户沿用</label>
+                  <button class="primary" type="button" :disabled="!merchantCategory[group.key]" @click="confirmMerchant(group.key)">确认 {{ group.count }} 笔</button>
+                </div>
+              </div>
+              <div class="table-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>日期</th>
+                      <th>摘要 / 对手</th>
+                      <th>金额</th>
+                      <th>现状</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="row in pendingRows.slice(0, 100)" :key="row.tx.txId">
+                      <td>{{ row.tx.bookingDate }}</td>
+                      <td>
+                        {{ store.ledger.settings.privacy ? '••••' : row.tx.summary
+                        }}<small>{{
+                          store.ledger.settings.privacy ? '••••' : row.tx.counterpartyName
+                        }}</small>
+                      </td>
+                      <td>{{ amount(row.tx.amount, row.tx.currency) }}</td>
+                      <td>
+                        {{ row.annotation?.reason || '待分类' }}
+                        <small v-if="row.annotation?.merchantKey">商户：{{ store.ledger.settings.privacy ? '••••' : row.annotation.merchantKey }}</small>
+                        <small v-if="row.annotation?.suggestedCategoryId">仅供核对：{{ categoryName(row.annotation.suggestedCategoryId, store.ledger.categories) }}</small>
+                        <small>{{ row.tx.quality.join('；') }}</small>
+                      </td>
+                      <td><button class="text-button" type="button" @click="openTx(row.tx)">核对</button></td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+            <div v-else-if="classifyTab === 'rules'">
+              <div class="form-grid">
+                <label
+                  >匹配字段<select v-model="ruleField">
+                    <option value="merchantKey">标准化商户</option>
+                    <option value="counterpartyName">对手信息</option>
+                    <option value="summary">交易摘要</option>
+                    <option value="channel">渠道</option>
+                  </select></label
+                ><label>{{ ruleField === 'merchantKey' ? '商户名称' : '包含文字' }}<input v-model="ruleValue" placeholder="例如：早阳包子" /></label
+                ><label
+                  >交易性质<select v-model="ruleNature">
+                    <option
+                      v-for="n in [
+                        'expense',
+                        'income',
+                        'internal_transfer',
+                        'refund',
+                        'asset_purchase',
+                        'credit_card_payment',
+                        'fee_or_interest_expense',
+                        'unknown',
+                      ]"
+                      :key="n"
+                    >
+                      {{ n }}
+                    </option>
+                  </select></label
+                ><label
+                  >类别<select v-model="ruleCategory">
+                    <option value="">不设类别</option>
+                    <option v-for="c in store.ledger.categories.filter((item) => !item.archived && (ruleField !== 'merchantKey' || ['meals','drinks','snacks','ecommerce','transport','life','other'].includes(item.categoryId)))" :key="c.categoryId" :value="c.categoryId">
+                      {{ c.name }}
+                    </option>
+                  </select></label
+                ><label>优先级<input v-model.number="rulePriority" type="number" min="0" max="100" /></label>
+              </div>
+              <p class="muted">预览：匹配 {{ rulePreview }} 笔未人工锁定记录。规则只在确认应用后重算。</p>
+              <div class="button-row">
+                <button class="primary" type="button" @click="saveRule">保存规则</button
+                ><button class="ghost" type="button" @click="applyRulesAndNotify">应用全部规则</button>
+              </div>
+              <div class="table-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>匹配</th>
+                      <th>性质</th>
+                      <th>类别</th>
+                      <th>优先级</th>
+                      <th>状态</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="r in store.ledger.rules" :key="r.ruleId">
+                      <td>{{ r.field }} {{ r.operator }} {{ r.value }}</td>
+                      <td>{{ r.nature }}</td>
+                      <td>{{ categoryName(r.categoryId, store.ledger.categories) }}</td>
+                      <td>{{ r.priority }}</td>
+                      <td>
+                        <input
+                          v-model="r.enabled"
+                          type="checkbox"
+                          aria-label="启用规则"
+                          @change="store.persist()"
+                        />
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+            <CategoryManager v-else-if="classifyTab === 'categories'" />
+            <div v-else>
+              <p class="muted">已确认的互转、退款和还款关联独立保存。关联操作可在交易详情中处理。</p>
+              <div v-for="link in store.ledger.links" :key="link.linkId" class="link-row">
+                <strong>{{ link.type }}</strong><span
+                  >{{ link.txIds.length }} 笔 · {{ link.createdAt.slice(0, 10) }}</span
+                ><button class="text-button" type="button" @click="store.removeLink(link.linkId)">
+                  解除关联
+                </button>
+              </div>
+              <div v-if="!store.ledger.links.length" class="empty-small">暂无人工确认关联。</div>
+            </div>
+          </section>
+          <ReconciliationPanel v-if="classifyTab === 'links'"
+        /></template>
+        <template v-else-if="page === 'data'"
+          ><PdfImportPanel :import-error="pdfImportError" @generated="acceptPdfXlsx" @reset="pdfImportError = ''" />
+          <ImportWizard ref="importWizard" />
+          <div class="data-grid">
+            <section class="panel">
+              <div class="section-heading">
+                <div>
+                  <span class="eyebrow">BACKUP & RESTORE</span>
+                  <h2>备份与恢复</h2>
+                  <p>备份包含敏感明细，请存放在安全位置。云同步不等于备份。</p>
+                </div>
+              </div>
+              <div class="button-row">
+                <button class="primary" type="button" :disabled="store.mode === 'demo'" @click="exportBackup">
+                  <Download :size="16" />下载 JSON 全量备份</button
+                ><label class="file-button"
+                  >选择备份文件<input type="file" accept=".json" @change="previewRestore"
+                /></label>
+              </div>
+              <div v-if="restorePlan" class="restore-plan">
+                <strong>恢复预检</strong>
+                <p>
+                  {{ restoreFile?.name }} · {{ restorePlan.accounts.length }} 个账户 ·
+                  {{ restorePlan.transactions.length }} 笔交易
+                </p>
+                <label
+                  ><input v-model="restoreMode" type="radio" value="merge" /> 合并，保留现有交易与分类</label
+                ><label><input v-model="restoreMode" type="radio" value="replace" /> 替换当前本地账本</label
+                ><button class="primary" type="button" @click="applyRestore">确认恢复</button>
+              </div>
+            </section>
+            <section class="panel">
+              <div class="section-heading">
+                <div>
+                  <span class="eyebrow">DATA QUALITY</span>
+                  <h2>数据质量</h2>
+                </div>
+              </div>
+              <div class="quality-row">
+                <span>交易总数</span><strong>{{ store.ledger.transactions.length }}</strong>
+              </div>
+              <div class="quality-row">
+                <span>待确认性质</span><strong>{{ store.analytics.unknownCount }}</strong>
+              </div>
+              <div class="quality-row">
+                <span>原工具或网站异常</span
+                ><strong>{{ store.ledger.transactions.filter((x) => x.quality.length).length }}</strong>
+              </div>
+              <div class="quality-row">
+                <span>确认覆盖区间</span
+                ><strong>{{ store.ledger.coverage.filter((x) => x.confirmed).length }}</strong>
+              </div>
+              <button class="text-button" type="button" @click="page = 'classification'">
+                进入核对工作台 →
+              </button>
+            </section>
+          </div>
+          <section class="panel">
+            <div class="section-heading">
+              <div>
+                <span class="eyebrow">IMPORT HISTORY</span>
+                <h2>导入批次</h2>
+              </div>
+            </div>
+            <div class="table-scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>时间</th>
+                    <th>批次 ID</th>
+                    <th>新增</th>
+                    <th>重复</th>
+                    <th>疑似</th>
+                    <th>状态</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="batch in [...store.ledger.batches].reverse()" :key="batch.batchId">
+                    <td>{{ batch.createdAt.slice(0, 16) }}</td>
+                    <td>{{ batch.batchId.slice(0, 8) }}</td>
+                    <td>{{ batch.count }}</td>
+                    <td>{{ batch.duplicateCount }}</td>
+                    <td>{{ batch.suspectedCount }}</td>
+                    <td>{{ batch.status }}</td>
+                    <td>
+                      <button
+                        v-if="store.mode !== 'demo'"
+                        class="text-button danger"
+                        type="button"
+                        @click="removeBatch(batch.batchId)"
+                      >
+                        撤销
+                      </button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section></template
+        >
+        <template v-else-if="page === 'settings'"
+          ><div class="data-grid">
+            <section class="panel">
+              <div class="section-heading">
+                <div>
+                  <span class="eyebrow">PREFERENCES</span>
+                  <h2>界面与隐私</h2>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <strong>显示主题</strong>
+                  <p>浅色 / 深色视觉主题</p>
+                </div>
+                <button class="ghost" type="button" @click="changeTheme">
+                  {{ store.ledger.settings.theme === 'light' ? '切换深色' : '切换浅色' }}
+                </button>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <strong>隐私模式</strong>
+                  <p>统一隐藏金额、商户、图表与导出操作</p>
+                </div>
+                <button class="ghost" type="button" @click="changePrivacy">
+                  {{ store.ledger.settings.privacy ? '关闭' : '开启' }}
+                </button>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <strong>默认币种</strong>
+                  <p>不同币种不会自动合并</p>
+                </div>
+                <select v-model="store.ledger.settings.currency" @change="store.persist()">
+                  <option>CNY</option>
+                  <option>USD</option>
+                  <option>HKD</option>
+                  <option>EUR</option>
+                  <option>JPY</option>
+                </select>
+              </div>
+            </section>
+            <section class="panel">
+              <div class="section-heading">
+                <div>
+                  <span class="eyebrow">LEDGER MODE</span>
+                  <h2>账本模式</h2>
+                </div>
+              </div>
+              <div class="mode-choice">
+                <button
+                  :class="{ active: store.mode === 'demo' }"
+                  type="button"
+                  @click="store.switchMode('demo')"
+                >
+                  <BookOpen :size="23" /><strong>虚构演示</strong><small>固定样本，重置后恢复</small></button
+                ><button
+                  :class="{ active: store.mode === 'local' }"
+                  type="button"
+                  @click="store.switchMode('local')"
+                >
+                  <Wallet :size="23" /><strong>本地账本</strong><small>存于此浏览器 IndexedDB</small>
+                </button>
+              </div>
+              <p class="muted">模式切换不会自动合并演示、浏览器本地与云端数据。</p>
+            </section>
+          </div>
+          <CloudPanel
+        /></template>
+      </main>
+    </div>
+    <div v-if="drawerTx" class="drawer-backdrop" @click.self="drawerTx = null">
+      <aside class="detail-drawer" role="dialog" aria-modal="true" aria-label="交易详情">
+        <div class="drawer-head">
+          <div>
+            <span class="eyebrow">TRANSACTION DETAIL</span>
+            <h2>交易详情</h2>
+          </div>
+          <button class="icon-button" type="button" aria-label="关闭详情" @click="drawerTx = null">×</button>
+        </div>
+        <div class="drawer-body">
+          <div class="detail-amount">{{ amount(drawerTx.amount, drawerTx.currency) }}</div>
+          <p>{{ drawerTx.bookingDate }} {{ drawerTx.transactionTime || '时间未知' }}</p>
+          <div class="detail-grid">
+            <div
+              v-for="[key, value] in Object.entries({
+                摘要: drawerTx.summary,
+                对手: drawerTx.counterpartyName,
+                账户: store.ledger.accounts.find((a) => a.accountId === drawerTx?.accountId)?.displayName,
+                余额: drawerTx.balance ? amount(drawerTx.balance, drawerTx.currency) : '未知',
+                参考号: drawerTx.reference,
+                渠道: drawerTx.channel,
+                原始备注: drawerTx.sourceRemark,
+                核对状态: drawerTx.sourceReviewStatus,
+                核对说明: drawerTx.sourceReviewNote,
+                来源定位: drawerTx.provenance,
+              })"
+              :key="key"
+            >
+              <span>{{ key }}</span><strong>{{
+                store.ledger.settings.privacy ? '••••' : value || '—'
+              }}</strong>
+            </div>
+          </div>
+          <h3>人工确认</h3>
+          <label
+            >交易性质<select v-model="editNature">
+              <option
+                v-for="n in [
+                  'expense',
+                  'income',
+                  'internal_transfer',
+                  'refund',
+                  'asset_purchase',
+                  'asset_redemption',
+                  'investment_gain',
+                  'debt_inflow',
+                  'debt_principal_payment',
+                  'credit_card_payment',
+                  'fee_or_interest_expense',
+                  'adjustment',
+                  'unknown',
+                ]"
+                :key="n"
+              >
+                {{ n }}
+              </option>
+            </select></label
+          ><label
+            >分类<select v-model="editCategory">
+              <option value="">未分类</option>
+              <option v-for="c in categoryOptions" :key="c.categoryId" :value="c.categoryId">
+                {{ c.name }}
+              </option>
+            </select></label
+          ><label
+            >我的备注<textarea
+              v-model="editNote"
+              rows="3"
+              placeholder="与银行原始备注分开保存"
+            ></textarea></label
+          ><button class="primary wide" type="button" @click="saveTx">保存人工确认</button>
+          <p v-if="editError" class="notice warning" role="alert">{{ editError }}</p>
+          <div v-if="store.mode === 'local'" class="correction-box">
+            <h3>更正原始事实</h3>
+            <p>保留更正前后值、原因与时间；仅适用于本地账本。</p>
+            <label
+              >字段<select v-model="correctionField">
+                <option value="amount">交易金额</option>
+                <option value="balance">交易后余额</option>
+                <option value="bookingDate">记账日期</option>
+              </select></label
+            ><label
+              >更正值<input
+                v-model="correctionValue"
+                :placeholder="
+                  correctionField === 'bookingDate' ? 'YYYY-MM-DD' : '按当前币种填写金额'
+                " /></label
+            ><label>原因<input v-model="correctionReason" placeholder="例如：对照账单发现解析错误" /></label
+            ><button class="ghost" type="button" @click="saveCorrection">记录更正</button>
+            <p v-if="correctionError" class="notice" role="status">{{ correctionError }}</p>
+            <div
+              v-for="item in store.ledger.corrections.filter((c) => c.txId === drawerTx?.txId)"
+              :key="item.correctionId"
+              class="correction-history"
+            >
+              {{ item.at.slice(0, 16) }} · {{ item.field }}：{{ item.before }} → {{ item.after
+              }}<small>{{ item.reason }}</small>
+            </div>
+          </div>
+          <details>
+            <summary>原始字段与溯源</summary>
+            <pre>{{
+              JSON.stringify(
+                {
+                  原始列数据: drawerTx.rawColumns,
+                  其他原始字段: drawerTx.extraFields,
+                  对方账号: store.ledger.settings.privacy ? '••••' : drawerTx.counterpartyIdentifier,
+                  原始凭证定位: drawerTx.provenance,
+                },
+                null,
+                2,
+              )
+            }}</pre>
+          </details>
+        </div>
+      </aside>
+    </div>
+    <div v-if="drillLabel" class="drawer-backdrop" @click.self="drillLabel = ''">
+      <aside class="detail-drawer" role="dialog" aria-modal="true" aria-label="图表明细">
+        <div class="drawer-head">
+          <div>
+            <span class="eyebrow">CHART DRILLDOWN</span>
+            <h2>{{ drillLabel }}</h2>
+          </div>
+          <button class="icon-button" type="button" aria-label="关闭明细" @click="drillLabel = ''">×</button>
+        </div>
+        <div class="drawer-body">
+          <p>同一全局筛选条件下的关联交易 · {{ drillRows.length }} 笔</p>
+          <button
+            v-for="row in drillRows"
+            :key="row.tx.txId"
+            class="drill-row"
+            type="button"
+            @click="openDrillTransaction(row.tx)"
+          >
+            {{ row.tx.bookingDate }} ·
+            {{ store.ledger.settings.privacy ? '••••' : row.tx.counterpartyName || row.tx.summary }}
+            <strong>{{ amount(row.tx.amount, row.tx.currency) }}</strong>
+          </button>
+          <div v-if="!drillRows.length" class="empty-small">
+            没有可直接匹配的交易。可在交易总账使用筛选查看。
+          </div>
+        </div>
+      </aside>
+    </div>
+  </div>
+</template>

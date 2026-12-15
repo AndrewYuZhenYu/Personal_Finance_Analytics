@@ -1,0 +1,337 @@
+import { describe, expect, it } from 'vitest'
+import ExcelJS from 'exceljs'
+import { aggregate } from '../../src/domain/analytics'
+import { backupBlob, exportStandardXlsx, validateBackup } from '../../src/domain/backup'
+import { chartDataset } from '../../src/charts/datasets'
+import { p0Charts } from '../../src/charts/registry'
+import { parseBusinessDate } from '../../src/domain/dates'
+import { parseMoney } from '../../src/domain/money'
+import {
+  matchImportRows,
+  parseWorkbook,
+  STANDARD_HEADERS,
+  transactionFingerprint,
+  type PreviewRow,
+} from '../../src/domain/import'
+import { balanceChecks, refundCandidates, transferCandidates } from '../../src/domain/reconciliation'
+import { demoLedger, emptyLedger } from '../../src/fixtures/demo'
+import type { Account, Annotation, DateFilter, Ledger, Nature, Transaction } from '../../src/domain/types'
+
+function sample(): { ledger: Ledger; filter: DateFilter } {
+  const ledger = emptyLedger()
+  const accounts: Account[] = ['A', 'B'].map((x) => ({
+    accountId: x,
+    bankName: `虚构银行${x}`,
+    sourceAccountKeys: [`DEMO-${x}`],
+    displayName: `账户${x}`,
+    accountType: 'bank',
+    ownerType: 'self',
+    active: true,
+    createdAt: '2026-01-01',
+  }))
+  ledger.accounts = accounts
+  const add = (date: string, accountId: string, value: string, nature: Nature, categoryId: string | null) => {
+    const tx: Transaction = {
+      schemaVersion: 1,
+      txId: `tx-${ledger.transactions.length}`,
+      accountId,
+      bookingDate: date,
+      transactionTime: null,
+      currency: 'CNY',
+      amount: parseMoney(value, 'CNY'),
+      balance: null,
+      summary: '虚构交易',
+      counterpartyName: '虚构对手',
+      counterpartyIdentifier: '',
+      counterpartyBank: '',
+      reference: '',
+      channel: '',
+      sourceRemark: '',
+      sourceDateTimeText: '',
+      legacyCounterparty: '',
+      extraFields: '',
+      rawColumns: '',
+      provenance: '',
+      sourceReviewStatus: '',
+      sourceReviewNote: '',
+      fingerprintVersion: 2,
+      fingerprint: '',
+      batchIds: ['sample'],
+      sourceRow: ledger.transactions.length + 2,
+      createdAt: '2026-01-01',
+      quality: [],
+    }
+    tx.fingerprint = transactionFingerprint(tx)
+    ledger.transactions.push(tx)
+    const annotation: Annotation = {
+      txId: tx.txId,
+      nature,
+      categoryId,
+      userNote: '',
+      tags: [],
+      classificationStatus: 'manual',
+      confidenceTier: '人工',
+      reason: '测试',
+      ruleId: null,
+      ruleVersion: null,
+      manualLocked: true,
+      revision: 1,
+      updatedAt: '2026-01-01',
+    }
+    ledger.annotations.push(annotation)
+  }
+  add('2026-01-01', 'A', '1000', 'income', 'income-2')
+  add('2026-01-01', 'A', '-40', 'expense', 'food-2')
+  add('2026-01-02', 'A', '-200', 'internal_transfer', null)
+  add('2026-01-02', 'B', '200', 'internal_transfer', null)
+  add('2026-01-02', 'B', '-30', 'expense', 'transport-1')
+  add('2026-01-03', 'A', '-50', 'expense', 'food-2')
+  add('2026-01-03', 'A', '10', 'refund', 'food-2')
+  add('2026-01-04', 'A', '-100', 'asset_purchase', null)
+  add('2026-01-04', 'A', '-5', 'unknown', null)
+  add('2026-01-05', 'A', '-10', 'expense', null)
+  ledger.links.push({
+    linkId: 'refund-1',
+    type: 'refund',
+    txIds: ['tx-1', 'tx-6'],
+    status: 'confirmed',
+    revision: 1,
+    createdAt: '2026-01-05',
+  })
+  ledger.coverage = accounts.map((a) => ({
+    coverageId: a.accountId,
+    accountId: a.accountId,
+    currency: 'CNY',
+    startDate: '2026-01-01',
+    endDate: '2026-01-05',
+    confirmed: true,
+    source: '虚构测试',
+  }))
+  return {
+    ledger,
+    filter: {
+      from: '2026-01-01',
+      to: '2026-01-05',
+      accountIds: [],
+      currency: 'CNY',
+      nature: '',
+      categoryId: '',
+      merchant: '',
+      search: '',
+    },
+  }
+}
+describe('精确金额与业务日期', () => {
+  it('保留零、符号和币种精度，拒绝非法金额', () => {
+    expect(parseMoney('0', 'CNY').minor).toBe('0')
+    expect(parseMoney('(1,234.56)', 'CNY').minor).toBe('-123456')
+    expect(parseMoney('￥1,200.00', 'CNY').minor).toBe('120000')
+    expect(() => parseMoney('1.001', 'CNY')).toThrow('精度')
+    expect(() => parseMoney('hello', 'CNY')).toThrow()
+  })
+  it('解析 1900/1904 序列并拒绝虚构闰日', () => {
+    expect(parseBusinessDate(1)).toBe('1900-01-01')
+    expect(parseBusinessDate(61)).toBe('1900-03-01')
+    expect(parseBusinessDate(1, true)).toBe('1904-01-02')
+    expect(() => parseBusinessDate(60)).toThrow()
+    expect(parseBusinessDate('2024年2月29日')).toBe('2024-02-29')
+    expect(() => parseBusinessDate('2025-02-29')).toThrow()
+  })
+})
+describe('统一统计引擎', () => {
+  it('符合规范的十笔交易核算例，跨账户互转保留两端', () => {
+    const { ledger, filter } = sample()
+    const a = aggregate(ledger, filter)
+    expect(a.rows).toHaveLength(10)
+    expect(a.inflow.toFixed(2)).toBe('1210.00')
+    expect(a.outflow.toFixed(2)).toBe('435.00')
+    expect(a.netFlow.toFixed(2)).toBe('775.00')
+    expect(a.income.toFixed(2)).toBe('1000.00')
+    expect(a.gross.toFixed(2)).toBe('130.00')
+    expect(a.refund.toFixed(2)).toBe('10.00')
+    expect(a.netExpense.toFixed(2)).toBe('120.00')
+    expect(a.surplus.toFixed(2)).toBe('880.00')
+    expect(a.savingsRate?.mul(100).toFixed(0)).toBe('88')
+    expect(a.expenseCount).toBe(4)
+    expect(a.unknownOutflow.toFixed(2)).toBe('5.00')
+    expect(a.categories.get('food')?.amount.toFixed(2)).toBe('90.00')
+    expect(a.categories.get('transport')?.amount.toFixed(2)).toBe('30.00')
+    expect(a.categories.get('uncategorized')?.amount.toFixed(2)).toBe('10.00')
+    expect(a.confirmedDays).toBe(5)
+    expect(a.dailyAverage?.toFixed(2)).toBe('24.00')
+    expect(a.median?.toFixed(2)).toBe('35.00')
+  })
+  it('币种隔离、无收入比率为 N/A、未覆盖日为空', () => {
+    const { ledger, filter } = sample()
+    const usd = { ...ledger.transactions[0], txId: 'usd', currency: 'USD', amount: parseMoney('50', 'USD') }
+    ledger.transactions.push(usd)
+    expect(aggregate(ledger, filter).inflow.toFixed(2)).toBe('1210.00')
+    filter.from = '2026-01-04'
+    filter.to = '2026-01-06'
+    const a = aggregate(ledger, filter)
+    expect(a.savingsRate).toBeNull()
+    expect(a.daily.find((x) => x.key === '2026-01-06')?.covered).toBe(false)
+  })
+  it('图表总额和明细口径一致', () => {
+    const { ledger, filter } = sample()
+    const a = aggregate(ledger, filter)
+    const c13 = chartDataset('C13', a, ledger, filter)
+    expect(c13.rows.reduce((s, x) => s + x.value, 0)).toBe(130)
+    const c26 = chartDataset('C26', a, ledger, filter)
+    expect(c26.rows.reduce((s, x) => s + x.value, 0)).toBe(4)
+    expect(p0Charts.length).toBeGreaterThan(30)
+  })
+  it('全部 P0 图表在固定合成账本下可生成数据或解释空状态', () => {
+    const ledger = demoLedger()
+    const filter: DateFilter = {
+      from: '2026-01-01',
+      to: '2026-12-31',
+      accountIds: [],
+      currency: 'CNY',
+      nature: '',
+      categoryId: '',
+      merchant: '',
+      search: '',
+    }
+    const data = aggregate(ledger, filter)
+    for (const chart of p0Charts) {
+      const result = chartDataset(chart.id, data, ledger, filter)
+      expect(Boolean(result.option || result.reason), chart.id).toBe(true)
+    }
+  })
+  it('余额图只合计同币种且同日可确定的账户余额', () => {
+    const { ledger, filter } = sample()
+    ledger.transactions[2].balance = parseMoney('760', 'CNY')
+    ledger.transactions[3].balance = parseMoney('200', 'CNY')
+    const usd = {
+      ...ledger.transactions[3],
+      txId: 'usd-balance',
+      currency: 'USD',
+      amount: parseMoney('10', 'USD'),
+      balance: parseMoney('1000', 'USD'),
+    }
+    ledger.transactions.push(usd)
+    const total = chartDataset('C37', aggregate(ledger, filter), ledger, filter)
+    expect(total.rows.find((row) => row.label === '2026-01-02')?.value).toBe(960)
+    ledger.transactions[3].balance = parseMoney('-20', 'CNY')
+    const balances = chartDataset('C35', aggregate(ledger, filter), ledger, filter)
+    expect(balances.rows.some((row) => row.value === -20)).toBe(true)
+    ledger.coverage[1].confirmed = false
+    expect(chartDataset('C37', aggregate(ledger, filter), ledger, filter).rows).toHaveLength(0)
+  })
+  it('无收入和不完整七日窗口不显示虚假零值', () => {
+    const { ledger, filter } = sample()
+    filter.from = '2026-01-04'
+    expect(chartDataset('C08', aggregate(ledger, filter), ledger, filter).rows).toHaveLength(0)
+    filter.from = '2026-01-01'
+    expect(chartDataset('C09', aggregate(ledger, filter), ledger, filter).rows).toHaveLength(0)
+    filter.to = '2026-01-07'
+    for (const item of ledger.coverage) item.endDate = '2026-01-07'
+    expect(chartDataset('C09', aggregate(ledger, filter), ledger, filter).rows).toHaveLength(1)
+  })
+})
+describe('Excel 合同与去重', () => {
+  it('按表头而非列号解析，保留账号前导零和原始字段', () => {
+    const wb = new ExcelJS.Workbook()
+    const ws = wb.addWorksheet('交易总表')
+    const headers = [...STANDARD_HEADERS].reverse()
+    ws.addRow(headers)
+    const fields: Record<string, unknown> = {
+      记账日期: '2026-01-01',
+      交易时间: '',
+      所属银行: '虚构银行',
+      账户标识: '00001234',
+      币种: 'RMB',
+      交易金额: '-12.30',
+      交易后余额: 0,
+      交易摘要: '原文Ａ',
+      对手信息: '虚构商户',
+      '对方账号/卡号': '00009999',
+      核对状态: '待核对',
+    }
+    ws.addRow(headers.map((h) => fields[h] ?? ''))
+    const p = parseWorkbook(wb, 'hash', emptyLedger())
+    expect(p.rows).toHaveLength(1)
+    expect(p.rows[0].status).toBe('new')
+    expect(p.rows[0].tx?.amount.minor).toBe('-1230')
+    expect(p.rows[0].tx?.balance?.minor).toBe('0')
+    expect(p.rows[0].tx?.counterpartyIdentifier).toBe('00009999')
+    expect(p.rows[0].tx?.summary).toBe('原文Ａ')
+    expect(p.rows[0].tx?.transactionTime).toBeNull()
+  })
+  it('相同弱证据不会自动删除两笔真实交易', () => {
+    const { ledger } = sample()
+    ledger.transactions = []
+    const t = { ...sample().ledger.transactions[0], amount: parseMoney('-12', 'CNY') }
+    t.fingerprint = transactionFingerprint(t)
+    const rows: PreviewRow[] = [1, 2].map((i) => ({
+      sourceRow: i,
+      status: 'new',
+      tx: { ...t, txId: `copy-${i}` },
+      original: {},
+      decision: 'keep',
+    }))
+    matchImportRows(rows, ledger)
+    expect(rows.map((x) => x.status)).toEqual(['new', 'new'])
+    ledger.transactions.push(t)
+    matchImportRows(rows, ledger)
+    expect(rows.map((x) => x.status)).toEqual(['suspected', 'suspected'])
+    expect(rows.every((x) => x.decision === 'pending')).toBe(true)
+  })
+})
+describe('备份', () => {
+  it('验证结构与引用，保留统计结果', async () => {
+    const { ledger, filter } = sample()
+    const input = JSON.parse(await backupBlob(ledger).text())
+    const restored = validateBackup(input)
+    expect(aggregate(restored, filter).netExpense.toFixed(2)).toBe('120.00')
+    input.transactions[0].accountId = 'missing'
+    expect(() => validateBackup(input)).toThrow('引用')
+    input.transactions[0].accountId = 'A'
+    input.transactions[0].amount.currency = 'USD'
+    expect(() => validateBackup(input)).toThrow('币种')
+    input.transactions[0].amount.currency = 'CNY'
+    input.settings.currency = 'JPY'
+    expect(validateBackup(input).settings.currency).toBe('JPY')
+  })
+})
+describe('标准 XLSX 导出', () => {
+  it('保持 21 列、账户标识和金额往返', async () => {
+    const { ledger } = sample()
+    const blob = await exportStandardXlsx(ledger.transactions, ledger.accounts)
+    const workbook = new ExcelJS.Workbook()
+    await workbook.xlsx.load(await blob.arrayBuffer())
+    const sheet = workbook.getWorksheet('交易总表')!
+    expect(sheet.getRow(1).getCell(19).text).toBe('原始凭证定位')
+    expect(sheet.getRow(1).getCell(20).text).toBe('核对状态')
+    expect(sheet.getRow(1).getCell(21).text).toBe('核对说明')
+    expect(sheet.getRow(2).getCell(4).text).toBe('DEMO-A')
+    const imported = parseWorkbook(workbook, 'new-hash', emptyLedger())
+    expect(imported.rows).toHaveLength(10)
+    expect(imported.rows[1].tx?.amount.minor).toBe('-4000')
+  })
+})
+describe('关联与余额核对', () => {
+  it('只有额外自有账户证据才提出互转候选', () => {
+    const { ledger } = sample()
+    expect(transferCandidates(ledger)).toHaveLength(0)
+    ledger.transactions[2].summary = '本人储蓄转出'
+    const candidates = transferCandidates(ledger)
+    expect(candidates).toHaveLength(1)
+    expect(candidates[0].from.accountId).toBe('A')
+    expect(candidates[0].to.accountId).toBe('B')
+  })
+  it('部分退款和余额差异保持可核对', () => {
+    const { ledger } = sample()
+    ledger.links = []
+    ledger.transactions[6].counterpartyName = ledger.transactions[1].counterpartyName
+    expect(refundCandidates(ledger).some((x) => x.refund.txId === 'tx-6')).toBe(true)
+    ledger.transactions[0].balance = parseMoney('1000', 'CNY')
+    ledger.transactions[1].balance = parseMoney('959', 'CNY')
+    const check = balanceChecks(ledger).find((x) => x.currentId === 'tx-1')
+    expect(check?.status).toBe('insufficient')
+    ledger.transactions[0].transactionTime = '09:00:00'
+    ledger.transactions[1].transactionTime = '10:00:00'
+    expect(balanceChecks(ledger).find((x) => x.currentId === 'tx-1')?.difference).toBe('-1')
+  })
+})

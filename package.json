@@ -1,0 +1,51 @@
+{
+  "name": "personal-finance-analytics",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --open",
+    "build": "vue-tsc --noEmit && vite build",
+    "typecheck": "vue-tsc --noEmit",
+    "lint": "eslint .",
+    "format": "prettier --write 'src/**/*.{ts,vue,css}' 'tests/**/*.ts' '*.ts'",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:e2e": "playwright test",
+    "test:perf": "vitest run --config vitest.perf.config.ts",
+    "test:perf-browser": "RUN_LARGE_IMPORT=1 playwright test tests/e2e/performance.spec.ts",
+    "test:rules": "firebase emulators:exec --project demo-pfa --only firestore 'vitest run --config vitest.rules.config.ts'",
+    "test:cloud": "VITE_FIREBASE_API_KEY=demo-key VITE_FIREBASE_AUTH_DOMAIN=demo-pfa.firebaseapp.com VITE_FIREBASE_PROJECT_ID=demo-pfa VITE_FIREBASE_APP_ID=demo-app VITE_FIREBASE_USE_EMULATORS=true firebase emulators:exec --project demo-pfa --only auth,firestore 'vitest run --config vitest.cloud.config.ts'",
+    "emulators": "firebase emulators:start --project demo-pfa --only auth,firestore",
+    "preview": "vite preview --host 127.0.0.1"
+  },
+  "dependencies": {
+    "decimal.js": "^10.6.0",
+    "dexie": "^4.2.1",
+    "echarts": "^6.0.0",
+    "exceljs": "^4.4.0",
+    "firebase": "^12.6.0",
+    "lucide-vue-next": "^0.468.0",
+    "mupdf": "1.28.6",
+    "pinia": "^3.0.3",
+    "vue": "^3.5.24",
+    "vue-router": "^4.6.3"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.1",
+    "@firebase/rules-unit-testing": "^5.0.0",
+    "@playwright/test": "^1.57.0",
+    "@types/node": "^24.10.1",
+    "@vitejs/plugin-vue": "^6.0.2",
+    "eslint": "^9.39.1",
+    "eslint-plugin-vue": "^10.6.0",
+    "firebase-tools": "^14.26.0",
+    "prettier": "^3.10.3",
+    "typescript": "~5.9.3",
+    "typescript-eslint": "^8.48.0",
+    "vite": "^7.2.4",
+    "vitest": "^4.0.14",
+    "vue-eslint-parser": "^10.2.0",
+    "vue-tsc": "^3.1.5"
+  }
+}

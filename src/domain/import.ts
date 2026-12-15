@@ -1,0 +1,334 @@
+import type ExcelJS from 'exceljs'
+import { parseBusinessDate } from './dates'
+import { normalizeCurrency, parseMoney } from './money'
+import type { Account, Ledger, Transaction } from './types'
+import { SCHEMA_VERSION } from './types'
+
+export const STANDARD_HEADERS = [
+  '记账日期',
+  '交易时间',
+  '所属银行',
+  '账户标识',
+  '币种',
+  '交易金额',
+  '交易后余额',
+  '交易摘要',
+  '对手信息',
+  '对方账号/卡号',
+  '对方开户行',
+  '交易参考号',
+  '交易渠道',
+  '交易用途/备注',
+  '原始交易时间',
+  '对方账户/银行',
+  '其他原始字段',
+  '原始列数据',
+  '原始凭证定位',
+  '核对状态',
+  '核对说明',
+] as const
+type Field = (typeof STANDARD_HEADERS)[number]
+const aliases: Partial<Record<Field, string[]>> = {
+  记账日期: ['交易日期', '账务日期'],
+  交易时间: ['交易时刻'],
+  所属银行: ['银行'],
+  账户标识: ['账号标识'],
+  币种: ['交易币种'],
+  交易金额: ['发生金额'],
+  交易后余额: ['余额'],
+  交易摘要: ['摘要'],
+  对手信息: ['交易对手'],
+  '对方账号/卡号': ['对方账号'],
+  交易参考号: ['银行流水号'],
+  '交易用途/备注': ['备注'],
+}
+const cleanHeader = (v: unknown) =>
+  String(v ?? '')
+    .normalize('NFKC')
+    .replace(/^\uFEFF/, '')
+    .replace(/\s+/g, '')
+    .trim()
+const normalizeText = (v: unknown) =>
+  String(v ?? '')
+    .normalize('NFKC')
+    .trim()
+function cellValue(cell: ExcelJS.Cell): unknown {
+  const value = cell.value
+  if (value && typeof value === 'object' && 'result' in value) return value.result
+  if (value && typeof value === 'object' && 'richText' in value)
+    return value.richText.map((x) => x.text).join('')
+  if (value && typeof value === 'object' && 'text' in value) return value.text
+  return value
+}
+export type PreviewRow = {
+  sourceRow: number
+  status: 'new' | 'duplicate' | 'suspected' | 'error'
+  tx?: Transaction
+  account?: Account
+  error?: string
+  original: Record<string, unknown>
+  decision: 'keep' | 'skip' | 'pending'
+}
+export type ImportPreview = {
+  fileHash: string
+  sheetNames: string[]
+  selectedSheet: string
+  rows: PreviewRow[]
+  accounts: Account[]
+  bindings: { sourceBank: string; sourceKey: string; accountId: string }[]
+  headerWarnings: string[]
+  fileName: string
+}
+export async function sha256(data: ArrayBuffer): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', data)
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('')
+}
+export async function readWorkbook(file: File, maxBytes = 15 * 1024 * 1024): Promise<{ workbook: ExcelJS.Workbook; fileHash: string }> {
+  if (file.size > maxBytes) throw new Error('文件超过导入大小限制')
+  const data = await file.arrayBuffer()
+  const fileHash = await sha256(data)
+  const ExcelJS = (await import('exceljs')).default
+  const workbook = new ExcelJS.Workbook()
+  await workbook.xlsx.load(data)
+  return { workbook, fileHash }
+}
+export function accountIdFor(bank: string, key: string, accounts: Account[]): string | null {
+  return (
+    accounts.find(
+      (account) =>
+        normalizeText(account.bankName) === normalizeText(bank) &&
+        account.sourceAccountKeys.some((sourceKey) => normalizeText(sourceKey) === normalizeText(key)),
+    )?.accountId ?? null
+  )
+}
+export function transactionFingerprint(tx: Transaction): string {
+  const norm = (s: string) => s.normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase()
+  return JSON.stringify([
+    2,
+    tx.accountId,
+    tx.currency,
+    tx.bookingDate,
+    tx.transactionTime ?? '~',
+    tx.amount.minor,
+    tx.balance?.minor ?? '~',
+    norm(tx.summary),
+    norm(tx.counterpartyName),
+    norm(tx.reference),
+  ])
+}
+export function matchImportRows(rows: PreviewRow[], ledger: Ledger): PreviewRow[] {
+  const existing = new Map<string, number>()
+  const weakIndex = new Map<string, { refs: Set<string>; missingRef: boolean }>()
+  const weakKey = (tx: Transaction) =>
+    JSON.stringify([
+      tx.accountId,
+      tx.currency,
+      tx.bookingDate,
+      tx.amount.minor,
+      tx.summary.normalize('NFKC').trim(),
+      tx.counterpartyName.normalize('NFKC').trim(),
+    ])
+  for (const tx of ledger.transactions) {
+    existing.set(tx.fingerprint, (existing.get(tx.fingerprint) ?? 0) + 1)
+    const key = weakKey(tx)
+    const item = weakIndex.get(key) ?? { refs: new Set<string>(), missingRef: false }
+    if (tx.reference) item.refs.add(tx.reference)
+    else item.missingRef = true
+    weakIndex.set(key, item)
+  }
+  const seen = new Map<string, number>()
+  for (const row of rows) {
+    const tx = row.tx
+    if (!tx || row.status === 'error') continue
+    const count = (seen.get(tx.fingerprint) ?? 0) + 1
+    seen.set(tx.fingerprint, count)
+    const matched = count <= (existing.get(tx.fingerprint) ?? 0)
+    const strong = Boolean(tx.reference || (tx.transactionTime && tx.balance))
+    const candidate = weakIndex.get(weakKey(tx))
+    const weak = Boolean(
+      candidate && (!tx.reference || candidate.missingRef || candidate.refs.has(tx.reference)),
+    )
+    row.status = matched ? (strong ? 'duplicate' : 'suspected') : weak ? 'suspected' : 'new'
+    row.decision = row.status === 'duplicate' ? 'skip' : row.status === 'new' ? 'keep' : 'pending'
+  }
+  return rows
+}
+export function parseWorkbook(
+  workbook: ExcelJS.Workbook,
+  fileHash: string,
+  ledger: Ledger,
+  sheetName = '交易总表',
+  mapping: Partial<Record<Field, number>> = {},
+  onProgress?: (current: number, total: number) => void,
+): ImportPreview {
+  const sheetNames = workbook.worksheets.map((x) => x.name)
+  const sheet = workbook.getWorksheet(sheetName)
+  if (!sheet)
+    return {
+      fileHash,
+      sheetNames,
+      selectedSheet: sheetName,
+      rows: [],
+      accounts: [],
+      bindings: [],
+      headerWarnings: ['未找到所选工作表，请选择 Sheet'],
+      fileName: '',
+    }
+  const header = sheet.getRow(1)
+  const found = new Map<Field, number>()
+  const warnings: string[] = []
+  const used = new Set<number>()
+  for (const field of STANDARD_HEADERS) {
+    const override = mapping[field]
+    const matches: number[] = []
+    for (let col = 1; col <= Math.min(header.cellCount, 100); col++) {
+      const name = cleanHeader(cellValue(header.getCell(col)))
+      if (name && [field, ...(aliases[field] ?? [])].some((a) => cleanHeader(a) === name)) matches.push(col)
+    }
+    if (override) matches.splice(0, matches.length, override)
+    if (matches.length > 1) warnings.push(`「${field}」有多个同名列，需手工映射`)
+    if (matches.length === 1 && !used.has(matches[0])) {
+      found.set(field, matches[0])
+      used.add(matches[0])
+    }
+  }
+  for (const field of ['记账日期', '交易金额'] as Field[])
+    if (!found.has(field)) warnings.push(`缺少必要列「${field}」`)
+  if (sheet.rowCount > 50001) throw new Error('工作表超过 50,000 行限制')
+  const accounts = [...ledger.accounts]
+  const rows: PreviewRow[] = []
+  const date1904 = Boolean((workbook.properties as { date1904?: boolean }).date1904)
+  for (let n = 2; n <= sheet.rowCount; n++) {
+    if (n % 500 === 0) onProgress?.(n - 1, sheet.rowCount - 1)
+    const excelRow = sheet.getRow(n)
+    if (!excelRow.hasValues) continue
+    const original: Record<string, unknown> = {}
+    for (let col = 1; col <= Math.min(header.cellCount, 100); col++) {
+      const name = normalizeText(cellValue(header.getCell(col))) || `列${col}`
+      original[name] = cellValue(excelRow.getCell(col))
+    }
+    const get = (field: Field) => {
+      const col = found.get(field)
+      return col ? cellValue(excelRow.getCell(col)) : null
+    }
+    try {
+      if (warnings.some((w) => w.includes('必要列') || w.includes('多个同名列')))
+        throw new Error('请先修复表头映射')
+      const bank = String(get('所属银行') ?? '').trim()
+      const key = String(get('账户标识') ?? '').trim()
+      if (!bank || !key) throw new Error('银行或账户标识缺失，请在原文件补充后重试')
+      for (const field of ['账户标识', '对方账号/卡号', '交易参考号'] as Field[]) {
+        const v = get(field)
+        if (typeof v === 'number' && Math.abs(v) >= 1e15)
+          throw new Error(`「${field}」以长数字存储，可能已丢失精度`)
+      }
+      const currency = normalizeCurrency(get('币种'))
+      const amount = parseMoney(get('交易金额'), currency)
+      const balanceRaw = get('交易后余额')
+      const balance =
+        balanceRaw === null || balanceRaw === undefined || String(balanceRaw).trim() === ''
+          ? null
+          : parseMoney(balanceRaw, currency)
+      const bookingDate = parseBusinessDate(get('记账日期'), date1904)
+      const timeRaw = get('交易时间')
+      const time = timeRaw instanceof Date ? timeRaw.toISOString().slice(11, 19) : normalizeText(timeRaw)
+      if (time && !/^([01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/.test(time)) throw new Error('交易时间无效')
+      let accountId = accountIdFor(bank, key, accounts)
+      if (!accountId) {
+        accountId = crypto.randomUUID()
+        accounts.push({
+          accountId,
+          bankName: bank,
+          sourceAccountKeys: [key],
+          displayName: `${bank} · ${key.slice(-4)}`,
+          accountType: 'bank',
+          ownerType: 'self',
+          active: true,
+          createdAt: new Date().toISOString(),
+        })
+      }
+      const text = (field: Field) => String(get(field) ?? '')
+      const tx: Transaction = {
+        schemaVersion: SCHEMA_VERSION,
+        txId: crypto.randomUUID(),
+        accountId,
+        bookingDate,
+        transactionTime: time || null,
+        currency,
+        amount,
+        balance,
+        summary: text('交易摘要'),
+        counterpartyName: text('对手信息'),
+        counterpartyIdentifier: text('对方账号/卡号'),
+        counterpartyBank: text('对方开户行'),
+        reference: text('交易参考号'),
+        channel: text('交易渠道'),
+        sourceRemark: text('交易用途/备注'),
+        sourceDateTimeText: text('原始交易时间'),
+        legacyCounterparty: text('对方账户/银行'),
+        extraFields: text('其他原始字段'),
+        rawColumns: text('原始列数据'),
+        provenance: text('原始凭证定位'),
+        sourceReviewStatus: text('核对状态'),
+        sourceReviewNote: text('核对说明'),
+        fingerprintVersion: 2,
+        fingerprint: '',
+        batchIds: [],
+        sourceRow: n,
+        createdAt: new Date().toISOString(),
+        quality: [],
+      }
+      if (!tx.summary && !tx.counterpartyName) tx.quality.push('摘要与对手均为空')
+      if (tx.sourceReviewStatus && tx.sourceReviewStatus !== '未发现规则异常')
+        tx.quality.push('原工具标记待核对')
+      tx.fingerprint = transactionFingerprint(tx)
+      rows.push({
+        sourceRow: n,
+        status: 'new',
+        tx,
+        account: accounts.find((a) => a.accountId === accountId),
+        original,
+        decision: 'keep',
+      })
+    } catch (err) {
+      rows.push({
+        sourceRow: n,
+        status: 'error',
+        error: err instanceof Error ? err.message : '未知解析错误',
+        original,
+        decision: 'skip',
+      })
+    }
+  }
+  onProgress?.(sheet.rowCount - 1, sheet.rowCount - 1)
+  return {
+    fileHash,
+    sheetNames,
+    selectedSheet: sheetName,
+    rows: matchImportRows(rows, ledger),
+    accounts: accounts.filter((a) => !ledger.accounts.some((old) => old.accountId === a.accountId)),
+    bindings: [],
+    headerWarnings: warnings,
+    fileName: '',
+  }
+}
+export function bindPreviewAccount(
+  preview: ImportPreview,
+  newId: string,
+  existingId: string,
+  ledger: Ledger,
+) {
+  const candidate = preview.accounts.find((a) => a.accountId === newId)
+  const existing = ledger.accounts.find((a) => a.accountId === existingId)
+  if (!candidate || !existing) throw new Error('账户映射不存在')
+  const sourceKey = candidate.sourceAccountKeys[0]
+  preview.bindings.push({ sourceBank: candidate.bankName, sourceKey, accountId: existingId })
+  for (const row of preview.rows)
+    if (row.tx?.accountId === newId) {
+      row.tx.accountId = existingId
+      row.account = existing
+      row.tx.fingerprint = transactionFingerprint(row.tx)
+    }
+  preview.accounts = preview.accounts.filter((a) => a.accountId !== newId)
+  matchImportRows(preview.rows, ledger)
+}

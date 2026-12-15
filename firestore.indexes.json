@@ -1,0 +1,1 @@
+{"indexes":[],"fieldOverrides":[{"collectionGroup":"transactions","fieldPath":"fingerprint","indexes":[]},{"collectionGroup":"transactions","fieldPath":"summary","indexes":[]},{"collectionGroup":"transactions","fieldPath":"counterpartyName","indexes":[]}]}

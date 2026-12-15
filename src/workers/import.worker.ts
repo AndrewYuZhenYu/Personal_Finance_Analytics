@@ -1,0 +1,51 @@
+import type ExcelJS from 'exceljs'
+import { parseWorkbook, readWorkbook, type ImportPreview } from '../domain/import'
+import type { Ledger } from '../domain/types'
+
+let workbook: ExcelJS.Workbook | null = null,
+  fileHash = '',
+  fileName = '',
+  ledger: Ledger
+type Start = { kind: 'start'; file: File; ledger: Ledger; generated?: boolean }
+type Parse = { kind: 'parse'; sheet: string; mapping: Record<string, number>; ledger: Ledger }
+function headers(sheet: string) {
+  const ws = workbook?.getWorksheet(sheet)
+  if (!ws) return []
+  return Array.from({ length: ws.getRow(1).cellCount }, (_, i) => ({
+    col: i + 1,
+    label: ws.getRow(1).getCell(i + 1).text,
+  }))
+}
+function parse(sheet: string, mapping: Record<string, number>) {
+  if (!workbook) throw new Error('工作簿未读取')
+  postMessage({
+    kind: 'stage',
+    label: '解析工作表',
+    current: 0,
+    total: workbook.getWorksheet(sheet)?.rowCount ?? 0,
+  })
+  const preview: ImportPreview = parseWorkbook(workbook, fileHash, ledger, sheet, mapping, (current, total) =>
+    postMessage({ kind: 'progress', current, total }),
+  )
+  preview.fileName = fileName
+  postMessage({ kind: 'result', preview, headers: headers(sheet) })
+}
+self.onmessage = async (event: MessageEvent<Start | Parse>) => {
+  try {
+    if (event.data.kind === 'start') {
+      ledger = event.data.ledger
+      fileName = event.data.file.name
+      postMessage({ kind: 'stage', label: '读取与校验 XLSX', current: 0, total: 0 })
+      const result = await readWorkbook(event.data.file, event.data.generated ? 100 * 1024 * 1024 : undefined)
+      workbook = result.workbook
+      fileHash = result.fileHash
+      const sheet = workbook.getWorksheet('交易总表') ? '交易总表' : (workbook.worksheets[0]?.name ?? '')
+      parse(sheet, {})
+    } else {
+      ledger = event.data.ledger
+      parse(event.data.sheet, event.data.mapping)
+    }
+  } catch (error) {
+    postMessage({ kind: 'error', message: error instanceof Error ? error.message : '导入解析失败' })
+  }
+}
