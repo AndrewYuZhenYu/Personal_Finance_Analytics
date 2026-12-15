@@ -52,6 +52,7 @@ import type {
 } from './domain/types'
 import { useLedgerStore } from './stores/ledger'
 
+const brandMarkUrl = `${import.meta.env.BASE_URL}brand-mark.webp?v=2`
 const store = useLedgerStore()
 const importWizard = ref<{ importGeneratedFile: (file: File, automatic: boolean) => boolean } | null>(null)
 const pdfImportError = ref('')
@@ -517,7 +518,7 @@ function openDrillTransaction(tx: Transaction) {
       <div class="brand">
         <img
           class="brand-mark"
-          src="/brand-mark.webp?v=2"
+          :src="brandMarkUrl"
           alt="财务分析中心"
           width="40"
           height="40"
