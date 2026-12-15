@@ -60,6 +60,15 @@ function ensureProbeWorker(): Worker {
   probeWorker = worker
   worker.onmessage = (event: MessageEvent<PdfMessage>) => {
     if (probeWorker !== worker) return
+    if (event.data.type === 'init_error') {
+      worker.terminate()
+      probeWorker = null
+      for (const pending of entries.value.filter((item) => item.needsPassword === null)) {
+        pending.needsPassword = 'unknown'
+        pending.detail = event.data.error || '无法预检，转换时再次检查'
+      }
+      return
+    }
     const entry = entries.value.find((item) => item.id === event.data.id)
     if (!entry) return
     if (event.data.type === 'probe_result') {
@@ -197,7 +206,7 @@ function startConversion() {
       progressText.value = `${progress.name}：${stages[progress.stage] || progress.stage}${progress.pages ? ` ${progress.page}/${progress.pages}` : ''}`
       progressPercent.value = progress.pages ? Math.round((progress.page / progress.pages) * 100) : 0
     } else if (data.type === 'result' && data.result) finishResult(batch, outcomes, data.result)
-    else if (data.type === 'error' || data.type === 'cancelled') {
+    else if (data.type === 'error' || data.type === 'cancelled' || data.type === 'init_error') {
       stopConversion()
       message.value = data.error || '转换未完成，请重试。'
     }
