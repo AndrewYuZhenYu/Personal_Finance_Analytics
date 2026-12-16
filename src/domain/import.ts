@@ -1,7 +1,7 @@
 import type ExcelJS from 'exceljs'
 import { parseBusinessDate } from './dates'
 import { normalizeCurrency, parseMoney } from './money'
-import type { Account, Ledger, Transaction } from './types'
+import type { Account, Transaction } from './types'
 import { SCHEMA_VERSION } from './types'
 
 export const STANDARD_HEADERS = [
@@ -60,6 +60,23 @@ function cellValue(cell: ExcelJS.Cell): unknown {
   if (value && typeof value === 'object' && 'text' in value) return value.text
   return value
 }
+export type ImportContext = { accounts: Account[]; transactions: Pick<Transaction,'fingerprint'>[] }
+export function importContext(ledger: ImportContext): ImportContext {
+  return { accounts: ledger.accounts.map(account=>({...account,sourceAccountKeys:[...account.sourceAccountKeys]})), transactions:ledger.transactions.map(tx=>({fingerprint:tx.fingerprint})) }
+}
+export function normalizeTransactionTime(value: unknown): string {
+  if (value instanceof Date) return value.toISOString().slice(11,19)
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value < 0 || value >= 1) throw new Error('Excel时间数值需为0至1之间的日内小数')
+    const seconds = Math.round(value * 86400)
+    if (seconds >= 86400) throw new Error('Excel时间跨越日界，请保留原始文本时间')
+    const hours = String(Math.floor(seconds/3600)).padStart(2,'0'), minutes = String(Math.floor(seconds/60)%60).padStart(2,'0')
+    return `${hours}:${minutes}${seconds%60 ? ':'+String(seconds%60).padStart(2,'0') : ''}`
+  }
+  const time = normalizeText(value)
+  if (time && !/^([01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/.test(time)) throw new Error('交易时间无效')
+  return time
+}
 export type PreviewRow = {
   sourceRow: number
   status: 'new' | 'duplicate' | 'suspected' | 'error'
@@ -82,6 +99,10 @@ export type ImportPreview = {
 export async function sha256(data: ArrayBuffer): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', data)
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('')
+}
+export async function importBatchId(preview: Pick<ImportPreview,'fileHash'|'selectedSheet'>): Promise<string> {
+  const sheet = await sha256(new TextEncoder().encode(preview.selectedSheet).buffer)
+  return `file-${preview.fileHash}-${sheet.slice(0,12)}`
 }
 export async function readWorkbook(file: File, maxBytes = 15 * 1024 * 1024): Promise<{ workbook: ExcelJS.Workbook; fileHash: string }> {
   if (file.size > maxBytes) throw new Error('文件超过导入大小限制')
@@ -112,7 +133,7 @@ export function transactionFingerprint(tx: Transaction): string {
     tx.accountId,
     tx.currency,
     tx.bookingDate,
-    tx.transactionTime ?? '~',
+    tx.transactionTime?.replace(/:00$/, time => tx.transactionTime!.length === 8 ? '' : time) ?? '~',
     tx.amount.minor,
     tx.balance?.minor ?? '~',
     norm(tx.summary),
@@ -120,7 +141,7 @@ export function transactionFingerprint(tx: Transaction): string {
     norm(tx.reference),
   ])
 }
-export function matchImportRows(rows: PreviewRow[], ledger: Ledger): PreviewRow[] {
+export function matchImportRows(rows: PreviewRow[], ledger: ImportContext): PreviewRow[] {
   const existing = new Map<string, number>()
   for (const tx of ledger.transactions) {
     existing.set(tx.fingerprint, (existing.get(tx.fingerprint) ?? 0) + 1)
@@ -132,10 +153,9 @@ export function matchImportRows(rows: PreviewRow[], ledger: Ledger): PreviewRow[
     const count = (seen.get(tx.fingerprint) ?? 0) + 1
     seen.set(tx.fingerprint, count)
     const strong = Boolean(tx.reference || (tx.transactionTime && tx.balance))
-    const matched = strong
-      ? (existing.get(tx.fingerprint) ?? 0) > 0 || count > 1
-      : count <= (existing.get(tx.fingerprint) ?? 0)
-    const suspected = !strong && (matched || count > 1)
+    const historyCount = existing.get(tx.fingerprint) ?? 0
+    const matched = strong && count <= historyCount
+    const suspected = (!strong && historyCount > 0) || (count > 1 && count > historyCount)
     row.status = suspected ? 'suspected' : matched ? 'duplicate' : 'new'
     row.decision = suspected ? 'pending' : matched ? 'skip' : 'keep'
   }
@@ -144,7 +164,7 @@ export function matchImportRows(rows: PreviewRow[], ledger: Ledger): PreviewRow[
 export function parseWorkbook(
   workbook: ExcelJS.Workbook,
   fileHash: string,
-  ledger: Ledger,
+  ledger: ImportContext,
   sheetName = '交易总表',
   mapping: Partial<Record<Field, number>> = {},
   onProgress?: (current: number, total: number) => void,
@@ -175,12 +195,13 @@ export function parseWorkbook(
     }
     if (override) matches.splice(0, matches.length, override)
     if (matches.length > 1) warnings.push(`「${field}」有多个同名列，需手工映射`)
+    if (matches.length === 1 && used.has(matches[0])) warnings.push(`「${field}」与其他字段映射到同一列，请重新映射`)
     if (matches.length === 1 && !used.has(matches[0])) {
       found.set(field, matches[0])
       used.add(matches[0])
     }
   }
-  for (const field of ['记账日期', '交易金额'] as Field[])
+  for (const field of ['记账日期','所属银行','账户标识','币种','交易金额'] as Field[])
     if (!found.has(field)) warnings.push(`缺少必要列「${field}」`)
   if (sheet.rowCount > 50001) throw new Error('工作表超过 50,000 行限制')
   const records: StandardRecord[] = []
@@ -195,7 +216,7 @@ export function parseWorkbook(
   return buildImportPreview(records, fileHash, ledger, { sheetNames, sheetName, warnings, date1904: Boolean(workbook.properties.date1904), onProgress })
 }
 export type StandardRecord = { sourceRow: number; values: Partial<Record<Field, unknown>>; original: Record<string, unknown> }
-export function buildImportPreview(records: StandardRecord[], fileHash: string, ledger: Ledger, options: { sheetName?: string; sheetNames?: string[]; warnings?: string[]; date1904?: boolean; onProgress?: (current: number, total: number) => void } = {}): ImportPreview {
+export function buildImportPreview(records: StandardRecord[], fileHash: string, ledger: ImportContext, options: { sheetName?: string; sheetNames?: string[]; warnings?: string[]; date1904?: boolean; onProgress?: (current: number, total: number) => void } = {}): ImportPreview {
   const accounts = [...ledger.accounts], rows: PreviewRow[] = [], bindings: ImportPreview['bindings'] = []
   const warnings = options.warnings ?? [], date1904 = options.date1904 ?? false
   for (const [index, record] of records.entries()) {
@@ -203,7 +224,7 @@ export function buildImportPreview(records: StandardRecord[], fileHash: string, 
     const get = (field: Field) => record.values[field] ?? null
     if (index % 500 === 0) options.onProgress?.(index, records.length)
     try {
-      if (warnings.some((w) => w.includes('必要列') || w.includes('多个同名列')))
+      if (warnings.some((w) => w.includes('必要列') || w.includes('多个同名列') || w.includes('同一列')))
         throw new Error('请先修复表头映射')
       const bank = String(get('所属银行') ?? '').trim()
       const key = String(get('账户标识') ?? '').trim()
@@ -221,9 +242,7 @@ export function buildImportPreview(records: StandardRecord[], fileHash: string, 
           ? null
           : parseMoney(balanceRaw, currency)
       const bookingDate = parseBusinessDate(get('记账日期'), date1904)
-      const timeRaw = get('交易时间')
-      const time = timeRaw instanceof Date ? timeRaw.toISOString().slice(11, 19) : normalizeText(timeRaw)
-      if (time && !/^([01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/.test(time)) throw new Error('交易时间无效')
+      const time = normalizeTransactionTime(get('交易时间'))
       let accountId = accountIdFor(bank, key, accounts)
       if (!accountId) {
         accountId = crypto.randomUUID()
@@ -307,7 +326,7 @@ export function buildImportPreview(records: StandardRecord[], fileHash: string, 
     fileName: '',
   }
 }
-export async function attachAccountDigests(preview: ImportPreview, ledger: Ledger): Promise<ImportPreview> {
+export async function attachAccountDigests(preview: ImportPreview, ledger: ImportContext): Promise<ImportPreview> {
   const accountMap = new Map(preview.accounts.map(account => [account.accountId, account]))
   const aliases = new Map<string, string>()
   for (const row of preview.rows) {
@@ -338,7 +357,7 @@ export function bindPreviewAccount(
   preview: ImportPreview,
   newId: string,
   existingId: string,
-  ledger: Ledger,
+  ledger: ImportContext,
 ) {
   const candidate = preview.accounts.find((a) => a.accountId === newId)
   const existing = ledger.accounts.find((a) => a.accountId === existingId)

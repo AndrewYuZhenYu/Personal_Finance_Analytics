@@ -16,7 +16,7 @@ const store = useLedgerStore()
 const email = ref(''),
   password = ref(''),
   trusted = ref(cloudCacheTrusted()),
-  scopeConfirmed = ref(false),
+  scopeConfirmed = ref(localStorage.getItem('pfa-cloud-scope-confirmed') === 'true'),
   busy = ref(false),
   status = ref('未登录'),
   error = ref(''),
@@ -45,12 +45,12 @@ async function connect() {
     const ledger = await loadCloud(user.uid, trusted.value)
     setCloudCacheTrusted(trusted.value)
     ledger.settings.syncConfirmed = true
-    ledger.settings.trustedDevice = trusted.value
     await store.enterCloud(user.uid, ledger)
-    await store.persist()
+    localStorage.setItem('pfa-cloud-scope-confirmed','true')
     status.value = '已连接'
   } catch (e) {
     error.value = describeError(e)
+    if (store.mode !== 'cloud') { uid.value = ''; await logoutCloud() }
     status.value = '连接失败'
   } finally {
     password.value = ''
@@ -128,6 +128,6 @@ async function disconnect() {
         {{ error || store.error }}
       </p></template
     >
-    <div v-if="firebaseConfigured && store.mode === 'cloud'" class="cloud-details"><p>已连接云账本 · {{ store.cloudStatus }}</p><p>上次确认同步：{{ store.cloudLastSync || '尚无' }}</p><button type="button" :disabled="store.importing" @click="disconnect">退出登录</button></div>
+    <div v-if="firebaseConfigured && store.mode === 'cloud'" class="cloud-details"><p>已连接云账本 · {{ store.cloudStatus }}</p><p>设备缓存选项仅保存在本机，改变后需关闭所有本网站标签并重新打开；退出登录不会擦除已启用的持久缓存。</p><button type="button" :disabled="busy || store.importing" @click="async () => { busy = true; try { await store.reconnectCloud() } catch (e) { error = describeError(e) } finally { busy = false } }">重新连接</button><p v-if="error" role="alert">{{ error }}</p><p>上次确认同步：{{ store.cloudLastSync || '尚无' }}</p><button type="button" :disabled="store.importing" @click="disconnect">退出登录</button></div>
   </section>
 </template>

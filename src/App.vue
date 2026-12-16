@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { deriveTransactionFacts, needsExpenseCategory } from './domain/transactionFacts'
+import { deriveTransactionFacts, effectiveExpenseCategory, needsExpenseCategory } from './domain/transactionFacts'
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, nextTick, ref, watch } from 'vue'
 import Decimal from 'decimal.js'
 import { prepareUserRule, planRuleChanges } from './domain/categories'
@@ -37,20 +37,12 @@ import { chartTransactions, type ChartSelection } from './charts/datasets'
 import { chartRegistry, p0Charts } from './charts/registry'
 import type { StandardRecord } from './domain/import'
 import { selected } from './domain/analytics'
-import { backupBlob, downloadBlob, exportCsv, exportStandardXlsx, validateBackup } from './domain/backup'
+import { backupBlob, downloadBlob, exportCsv, exportStandardXlsx, planBackupMerge, validateBackup } from './domain/backup'
 import { categoryName, merchantKeyFor } from './domain/categories'
 import { addDays, localToday } from './domain/dates'
 import { formatAmount, moneyDecimal } from './domain/money'
 import type {
-  Account,
-  Annotation,
-  Batch,
-  Category,
-  Correction,
-  Coverage,
   Ledger,
-  Link,
-  Rule,
   Transaction,
 } from './domain/types'
 import { useLedgerStore } from './stores/ledger'
@@ -60,6 +52,7 @@ const store = useLedgerStore()
 const authReady = ref(false)
 const importWizard = ref<{ importStructuredRows: (records: StandardRecord[], sourceHash: string) => Promise<string> } | null>(null)
 const pdfImportError = ref('')
+const importFormat = ref<'pdf'|'xlsx'>('pdf')
 const pdfPanel = ref<{ clearPasswords: () => void } | null>(null)
 async function acceptPdfXlsx(records: StandardRecord[], sourceHash: string): Promise<string> {
   if (!importWizard.value) return '入库组件尚未就绪，请重试'
@@ -98,6 +91,7 @@ const correctionField = ref<'amount' | 'balance' | 'bookingDate'>('amount'),
   correctionReason = ref(''),
   correctionError = ref('')
 const bulkCategory = ref('')
+const ruleDraftId = ref(crypto.randomUUID())
 const ruleField = ref<'summary' | 'counterpartyName' | 'channel' | 'merchantKey'>('merchantKey'),
   ruleValue = ref(''),
   ruleCategory = ref(''),
@@ -150,12 +144,18 @@ const pendingRows = computed(() => {
     .filter(({ tx, annotation }) => needsExpenseCategory(tx, annotation, store.ledger.categories, store.ledger.settings.ownerName))
 })
 const classificationCurrency = ref('CNY'), pendingPage = ref(1), pendingSearch = ref(''), pendingUnrecognized = ref(false)
+const classificationView = ref('pending')
+const classificationExpenseRows = computed(()=>{
+  const annotations = new Map(store.ledger.annotations.map(a=>[a.txId,a]))
+  return store.ledger.transactions.filter(tx=>{ const facts = deriveTransactionFacts(tx,store.ledger.settings.ownerName); return tx.currency === classificationCurrency.value && facts.included && facts.direction === 'outflow' }).map(tx=>({tx,annotation:annotations.get(tx.txId)}))
+})
+const classifiedRows = computed(()=>classificationExpenseRows.value.filter(row=>effectiveExpenseCategory(row.tx,row.annotation,store.ledger.categories,store.ledger.settings.ownerName) !== 'uncategorized'))
 const scopedPendingRows = computed(() => pendingRows.value.filter(({ tx }) => tx.currency === classificationCurrency.value))
 const pendingAmount = computed(() => scopedPendingRows.value.reduce((sum, { tx }) => sum.plus(moneyDecimal(tx.amount).abs()), new Decimal(0)))
-const filteredPendingRows = computed(() => scopedPendingRows.value.filter(({ tx, annotation }) =>
+const filteredPendingRows = computed(() => (classificationView.value === 'pending' ? scopedPendingRows.value : classifiedRows.value.filter(row=>classificationView.value === 'all' || row.annotation?.classificationStatus === classificationView.value)).filter(({ tx, annotation }) =>
   (!pendingUnrecognized.value || !(annotation?.merchantKey ?? merchantKeyFor(tx, store.ledger.accounts))) &&
   (!pendingSearch.value || [tx.summary, tx.counterpartyName, tx.sourceRemark, annotation?.userNote].some(text => text?.toLowerCase().includes(pendingSearch.value.toLowerCase())))))
-watch([pendingSearch, pendingUnrecognized, classificationCurrency], () => { pendingPage.value = 1 })
+watch([pendingSearch, pendingUnrecognized, classificationCurrency, classificationView], () => { pendingPage.value = 1 })
 watch(() => filteredPendingRows.value.length, count => { pendingPage.value = Math.min(pendingPage.value, Math.max(1, Math.ceil(count / 100))) })
 const pendingChecked = ref<string[]>([]), pendingCategory = ref(''), pendingSaving = ref(false)
 const qualityPage = ref(1), qualitySearch = ref('')
@@ -205,6 +205,11 @@ const visibleCharts = computed(() =>
 )
 const drillSelection = ref<ChartSelection | null>(null)
 const drillRows = computed(() => drillSelection.value ? chartTransactions(drillSelection.value, store.analytics, store.ledger) : [])
+const drillCoverageRows = computed(()=> {
+  if (drillSelection.value?.chartId !== 'C49') return []
+  const accountId = drillSelection.value.key ?? store.ledger.accounts.find(account=>account.displayName === drillSelection.value!.label)?.accountId
+  return store.ledger.coverage.filter(c=>c.confirmed && c.accountId === accountId && c.currency === store.filter.currency && (!store.filter.from || c.endDate >= store.filter.from) && (!store.filter.to || c.startDate <= store.filter.to)).map(c=>({...c,startDate:store.filter.from && store.filter.from > c.startDate ? store.filter.from:c.startDate,endDate:store.filter.to && store.filter.to < c.endDate ? store.filter.to:c.endDate}))
+})
 const categoryOptions = computed(() => store.ledger.categories.filter(c => !c.archived && c.kind === 'expense')
   .sort((a, b) => a.order - b.order || a.name.localeCompare(b.name)))
 const drawerEligible = computed(() => {
@@ -215,8 +220,8 @@ const drawerEligible = computed(() => {
 const rulePreview = computed(() => {
   try {
     if (!ruleCategory.value) return 0
-    const rule = prepareUserRule({ enabled:true,priority:rulePriority.value,field:ruleField.value,operator:ruleField.value === 'merchantKey' ? 'exact' : 'includes',value:ruleValue.value,nature:'expense',categoryId:ruleCategory.value },store.ledger.rules,'preview-rule')
-    return planRuleChanges(store.ledger,[...store.ledger.rules.filter(item=>item.ruleId !== rule.ruleId),rule]).filter(change=>change.next.ruleId === rule.ruleId).length
+    const rule = prepareUserRule({ enabled:true,priority:rulePriority.value,field:ruleField.value,operator:ruleField.value === 'merchantKey' ? 'exact' : 'includes',value:ruleValue.value,nature:'expense',categoryId:ruleCategory.value },store.ledger.rules,ruleDraftId.value)
+    return planRuleChanges(store.ledger,[...store.ledger.rules.filter(item=>item.ruleId !== rule.ruleId),rule]).length
   } catch { return 0 }
 })
 const bulkSaving = ref(false), ruleSaving = ref(false), txSaving = ref(false)
@@ -244,6 +249,14 @@ async function saveAction(key: string, action: () => Promise<unknown>) {
 }
 const drillPage = ref(1)
 watch(drillLabel, () => { drillPage.value = 1 })
+const expandedMerchant = ref(''), merchantDetailPage = ref(1), merchantExcluded = ref<string[]>([])
+const merchantRuleRetries = ref<Record<string,string>>({})
+watch(expandedMerchant,()=>{merchantDetailPage.value=1})
+async function retryMerchantRule(key:string) {
+  const categoryId = merchantRuleRetries.value[key]
+  await store.addRule({enabled:true,priority:80,field:'merchantKey',operator:'exact',value:key,nature:'expense',categoryId})
+  delete merchantRuleRetries.value[key]
+}
 const merchantOrder = new Map<string, number>()
 function resultMessage(result: { succeeded: string[]; conflicts: string[]; failed: string[]; errors: string[] }) {
   return `成功 ${result.succeeded.length} 笔，冲突 ${result.conflicts.length} 笔，失败/待核对 ${result.failed.length} 笔${result.errors.length ? '；' + result.errors.join('；') : ''}`
@@ -309,7 +322,7 @@ async function saveOwnerName() {
   const settings = store.ledger.settings
   const oldName = settings.ownerName
   ownerNameSaving.value = true
-  try { settings.ownerName = name; await store.persist(); feedback.value = '本人姓名已保存'; ownerNameDraft.value = '' }
+  try { await store.updateSettings({ownerName:name}); feedback.value = '本人姓名已保存'; ownerNameDraft.value = '' }
   catch (e) { if (oldName === undefined) delete settings.ownerName; else settings.ownerName = oldName; feedback.value = e instanceof Error ? e.message : '保存失败' }
   finally { ownerNameSaving.value = false }
 }
@@ -426,7 +439,8 @@ async function saveRule() {
       value: ruleValue.value.trim(),
       nature: 'expense',
       categoryId: ruleCategory.value || null,
-    })
+    },ruleDraftId.value)
+    ruleDraftId.value = crypto.randomUUID()
     feedback.value = `规则已保存，按当前优先级预计更新 ${count} 笔未锁定记录。点击“应用规则”后生效。`
     ruleValue.value = ''
   } catch (error) {
@@ -435,16 +449,18 @@ async function saveRule() {
 }
 async function confirmMerchant(key: string) {
   if (merchantSaving.value[key]) return
-  const ids = [...(pendingMerchantGroups.value.find(group => group.key === key)?.ids ?? [])]
-  const category = merchantCategory.value[key], remember = merchantRemember.value[key] !== false
+  const groupIds = pendingMerchantGroups.value.find(group => group.key === key)?.ids ?? []
+  const ids = groupIds.filter(id=>!merchantExcluded.value.includes(id))
+  const category = merchantCategory.value[key], remember = merchantRemember.value[key] !== false && ids.length === groupIds.length
   merchantSaving.value[key] = true
   merchantErrors.value[key] = ''
   try {
     const result = await store.confirmMerchantGroup(key, category, remember, ids)
     const message = `${resultMessage(result)}；${result.ruleSaved ? '未来规则已保存' : remember ? '未来规则未保存' : '仅本次分类'}${result.ruleError ? '：' + result.ruleError : ''}`
     feedback.value = message
+    if (result.ruleError) merchantRuleRetries.value[key] = category
     if (result.failed.length || result.conflicts.length || result.ruleError) merchantErrors.value[key] = message
-    else { delete merchantCategory.value[key]; delete merchantRemember.value[key] }
+    else { delete merchantCategory.value[key]; delete merchantRemember.value[key]; merchantExcluded.value = merchantExcluded.value.filter(id=>!ids.includes(id)) }
   } catch (error) { merchantErrors.value[key] = error instanceof Error ? error.message : '同商户确认失败' }
   finally { merchantSaving.value[key] = false }
 }
@@ -474,14 +490,8 @@ async function addCoverage() {
   catch (error) { store.ledger.coverage = store.ledger.coverage.filter(c => c.coverageId !== coverageId); feedback.value = error instanceof Error ? error.message : '覆盖区间保存失败' }
   finally { actionSaving.value.coverage = false }
 }
-function changeTheme() {
-  store.ledger.settings.theme = store.ledger.settings.theme === 'light' ? 'dark' : 'light'
-  store.persist()
-}
-function changePrivacy() {
-  store.ledger.settings.privacy = !store.ledger.settings.privacy
-  store.persist()
-}
+function changeTheme() { void saveAction('theme',()=>store.updateSettings({theme:store.ledger.settings.theme === 'light' ? 'dark':'light'})) }
+function changePrivacy() { void saveAction('privacy',()=>store.updateSettings({privacy:!store.ledger.settings.privacy})) }
 function exportBackup() {
   if (store.ledger.settings.privacy || (store.mode === 'cloud' && store.cloudStatus !== '已同步')) { feedback.value = '请先关闭隐私模式并等待同步完成'; return }
   if (store.mode === 'demo') {
@@ -511,39 +521,9 @@ async function applyRestore() {
       if (!confirm(`将替换当前本地账本 ${next.transactions.length} 笔交易。请确认已备份。`)) return
       await store.setLedger(restorePlan.value)
     } else {
-      const incoming = restorePlan.value
-      const existingAccounts = new Map(next.accounts.map((account) => [account.accountId, account]))
-      const existingTransactions = new Map(next.transactions.map((tx) => [tx.txId, tx]))
-      for (const account of incoming.accounts) {
-        const existing = existingAccounts.get(account.accountId)
-        if (
-          existing &&
-          (existing.bankName !== account.bankName ||
-            existing.sourceAccountKeys.join('|') !== account.sourceAccountKeys.join('|'))
-        )
-          throw new Error(`账户 ${account.accountId} 的同 ID 内容不一致，请检查后选择替换或使用其他备份`)
-      }
-      for (const tx of incoming.transactions) {
-        const existing = existingTransactions.get(tx.txId)
-        if (existing && (existing.fingerprint !== tx.fingerprint || existing.accountId !== tx.accountId))
-          throw new Error(`交易 ${tx.txId} 的同 ID 内容不一致，已停止合并`)
-      }
-      const merge = <T extends object>(key: keyof Ledger, id: keyof T) => {
-        const target = next[key] as T[]
-        const sources = incoming[key] as T[]
-        const ids = new Set(target.map((item) => String(item[id])))
-        target.push(...sources.filter((item) => !ids.has(String(item[id]))))
-      }
-      merge<Account>('accounts', 'accountId')
-      merge<Transaction>('transactions', 'txId')
-      merge<Annotation>('annotations', 'txId')
-      merge<Category>('categories', 'categoryId')
-      merge<Rule>('rules', 'ruleId')
-      merge<Link>('links', 'linkId')
-      merge<Batch>('batches', 'batchId')
-      merge<Coverage>('coverage', 'coverageId')
-      merge<Correction>('corrections', 'correctionId')
-      await store.setLedger(validateBackup(next))
+      const merge = planBackupMerge(next,restorePlan.value)
+      if (merge.conflicts.length) throw new Error(`合并已停止，未修改账本；${merge.conflicts.length}项冲突：${merge.conflicts.join('；')}。请先核对备份，或明确选择替换并确认。`)
+      await store.setLedger(validateBackup(merge.ledger))
     }
     restorePlan.value = null
     restoreFile.value = null
@@ -779,6 +759,8 @@ function openDrillTransaction(tx: Transaction) {
         <div v-if="feedback" class="notice feedback" role="status">
           {{ feedback }} <button type="button" aria-label="关闭提示" @click="feedback = ''">×</button>
         </div>
+        <p v-if="store.filter.from && store.filter.to && store.filter.from > store.filter.to && !['data','settings','classification'].includes(page)" class="notice warning" role="alert">起始日期不能晚于结束日期，请修正日期范围。</p>
+        <p v-if="store.analytics.rangeTruncated && !['data','settings','classification'].includes(page)" class="notice warning">范围超过100年，仅绘制有记录的日期；收入支出和日均仍按完整选区计算。请缩小日期以查看连续日历。</p>
         <template v-if="page === 'overview'"
           ><div class="kpi-grid">
             <div class="kpi-card featured">
@@ -802,7 +784,7 @@ function openDrillTransaction(tx: Transaction) {
               ><strong>{{
                 store.analytics.dailyAverage ? amount(store.analytics.dailyAverage) : 'N/A'
               }}</strong
-              ><small>{{ store.analytics.confirmedDays }} 个确认覆盖日</small>
+              ><small>{{ store.analytics.selectedDays }} 个选中自然日 · 已记录日均，完整性未必已确认</small>
             </div>
             <div class="kpi-card alert">
               <span>支出待分类</span><strong>{{ store.analytics.pendingCount }} 笔</strong
@@ -820,7 +802,7 @@ function openDrillTransaction(tx: Transaction) {
           </div>
           <div class="charts-grid">
             <ChartCard
-              v-for="id in ['C01', 'C06', 'C13', 'C35']"
+              v-for="id in ['C01', 'C06', 'C13']"
               :id="id"
               :key="id"
               :analytics="store.analytics"
@@ -1185,8 +1167,7 @@ function openDrillTransaction(tx: Transaction) {
             </div>
             <div class="pagination"><button type="button" @click="checked = pagedRows.map(row => row.tx.txId)">选择当前页</button><button type="button" @click="checked = []">清空选择</button>
               <span
-                >第 {{ ledgerPage }} / {{ Math.max(1, Math.ceil(filteredRows.length / 50)) }} 页，每页 50
-                笔</span
+                >第 {{ ledgerPage }} / {{ Math.max(1, Math.ceil(filteredRows.length / 50)) }} 页，每页 50 笔 · 当前 {{ filteredRows.length ? (ledgerPage - 1) * 50 + 1 : 0 }}—{{ Math.min(ledgerPage * 50,filteredRows.length) }} / {{ filteredRows.length }} 笔</span
               ><button class="ghost" type="button" :disabled="ledgerPage <= 1" @click="ledgerPage--">
                 上一页</button
               ><button
@@ -1302,7 +1283,7 @@ function openDrillTransaction(tx: Transaction) {
               </button>
             </div>
             <div v-if="classifyTab === 'pending'">
-              <p>默认全账本，不受分析日期或账户筛选影响；不同币种分别统计。</p>
+              <p>默认全账本，不受分析日期或账户筛选影响；不同币种分别统计。当前币种应分类 {{ classificationExpenseRows.length }} 笔 = 已分类 {{ classifiedRows.length }} + 待分类 {{ scopedPendingRows.length }}；人工/规则仅为已分类来源。</p><div class="button-row"><button @click="classificationView = 'pending'">待分类 {{ scopedPendingRows.length }}</button><button @click="classificationView = 'all'">全部已分类 {{ classifiedRows.length }}</button><button @click="classificationView = 'manual'">人工来源</button><button @click="classificationView = 'rule'">规则来源</button></div>
               <div class="button-row"><select v-model="classificationCurrency"><option v-for="currency in [...new Set(['CNY', ...store.ledger.transactions.map(tx => tx.currency)])]" :key="currency">{{ currency }}</option></select><input v-model="pendingSearch" placeholder="搜索全部待分类支出" /><label><input v-model="pendingUnrecognized" type="checkbox" />仅无法辨认商户</label></div>
               <div class="stat-strip">
                 <span>全账本待分类支出 <b>{{ amount(pendingAmount, classificationCurrency) }}</b></span>
@@ -1312,16 +1293,16 @@ function openDrillTransaction(tx: Transaction) {
                 ><span
                   >规则建议
                   <b>{{
-                    store.analytics.rows.filter((x) => x.annotation?.classificationStatus === 'rule').length
+                    classifiedRows.filter((x) => x.annotation?.classificationStatus === 'rule').length
                   }}</b></span
                 ><span
                   >人工确认
                   <b>{{
-                    store.analytics.rows.filter((x) => x.annotation?.classificationStatus === 'manual').length
+                    classifiedRows.filter((x) => x.annotation?.classificationStatus === 'manual').length
                   }}</b></span
                 >
               </div>
-              <div v-if="pendingMerchantGroups.length" class="merchant-confirm-list">
+              <div v-if="classificationView === 'pending' && pendingMerchantGroups.length" class="merchant-confirm-list">
                 <h3>同一商户批量确认</h3><p>可归组 {{ pendingMerchantGroups.reduce((n, group) => n + group.count, 0) }} 笔；无法归组 {{ scopedPendingRows.length - pendingMerchantGroups.reduce((n, group) => n + group.count, 0) }} 笔。两者合计等于全账本当前币种待分类。</p>
                 <div class="button-row"><input v-model="newCategoryName" maxlength="80" placeholder="新增支出类别名称" :disabled="newCategorySaving" /><button type="button" :disabled="newCategorySaving || !newCategoryName.trim()" @click="addInlineCategory">{{ newCategorySaving ? '正在保存…' : '＋新增支出类别' }}</button></div>
                 <p class="muted">仅按已识别的商户名称归组；支付机构名称和不明确的交易不会自动套用。</p>
@@ -1334,10 +1315,13 @@ function openDrillTransaction(tx: Transaction) {
                   </select>
                   <label class="checkbox"><input type="checkbox" :disabled="merchantSaving[group.key]" :checked="merchantRemember[group.key] !== false" @change="merchantRemember[group.key] = ($event.target as HTMLInputElement).checked" />以后同商户沿用</label>
                   <button class="primary" type="button" :disabled="!merchantCategory[group.key] || merchantSaving[group.key]" @click="confirmMerchant(group.key)">{{ merchantSaving[group.key] ? '正在保存…' : `确认 ${group.count} 笔` }}</button>
+                  <button type="button" :disabled="merchantSaving[group.key]" @click="expandedMerchant = expandedMerchant === group.key ? '' : group.key">{{ expandedMerchant === group.key ? '收起明细' : '展开核对/排除个别记录' }}</button>
+                  <div v-if="expandedMerchant === group.key" class="merchant-group-details"><p>勾选表示排除本次批量操作；排除个别记录时仅分类本次所选，不保存整组未来规则。</p><div v-for="row in pendingRows.filter(row => group.ids.includes(row.tx.txId)).slice((merchantDetailPage - 1) * 50, merchantDetailPage * 50)" :key="row.tx.txId"><label><input v-model="merchantExcluded" type="checkbox" :value="row.tx.txId" :disabled="merchantSaving[group.key]" />排除</label><button type="button" @click="openTx(row.tx)">{{ row.tx.bookingDate }} · {{ amount(row.tx.amount,row.tx.currency) }} · {{ store.ledger.settings.privacy ? '••••' : row.tx.summary }}</button></div><button :disabled="merchantDetailPage <= 1" @click="merchantDetailPage--">上一页</button><span>{{ merchantDetailPage }} / {{ Math.max(1,Math.ceil(group.count/50)) }}</span><button :disabled="merchantDetailPage * 50 >= group.count" @click="merchantDetailPage++">下一页</button></div>
                   <p v-if="merchantErrors[group.key]" role="alert">{{ merchantErrors[group.key] }}</p>
                 </div>
                 </TransitionGroup>
               </div>
+              <div v-for="(categoryId, key) in merchantRuleRetries" :key="key" class="notice warning"><span>分类已处理，但未来规则尚未保存：{{ store.ledger.settings.privacy ? '••••' : key }} · {{ categoryName(categoryId,store.ledger.categories) }}</span><button type="button" :disabled="actionSaving[key]" @click="saveAction(key, () => retryMerchantRule(key))">重试保存未来规则</button></div>
               <div class="button-row"><button type="button" :disabled="pendingSaving" @click="pendingChecked = filteredPendingRows.slice((pendingPage - 1) * 100, pendingPage * 100).map(row => row.tx.txId)">选择本页</button><button type="button" :disabled="pendingSaving" @click="pendingChecked = []">清空选择</button><span>已选 {{ pendingChecked.length }} 笔</span><select v-model="pendingCategory" :disabled="pendingSaving"><option value="">选择支出类别</option><option v-for="category in categoryOptions" :key="category.categoryId" :value="category.categoryId">{{ category.name }}</option></select><button type="button" :disabled="pendingSaving || !pendingChecked.length || !pendingCategory" @click="classifyPendingSelection">{{ pendingSaving ? '正在保存…' : '批量分类所选' }}</button></div>
               <div class="table-scroll">
                 <table>
@@ -1398,7 +1382,7 @@ function openDrillTransaction(tx: Transaction) {
                   </select></label
                 ><label>优先级<input v-model.number="rulePriority" type="number" min="0" max="100" /></label>
               </div>
-              <p class="muted">预览：匹配 {{ rulePreview }} 笔未人工锁定记录。规则只在确认应用后重算。</p>
+              <p class="muted">预览：保存本规则后应用全部规则，按当前优先级预计更新 {{ rulePreview }} 笔未人工锁定记录。</p>
               <div class="button-row">
                 <button class="primary" type="button" :disabled="ruleSaving" @click="saveRule">保存规则</button
                 ><button class="ghost" type="button" :disabled="ruleSaving" @click="applyRulesAndNotify">{{ ruleSaving ? '正在保存…' : '应用全部规则' }}</button>
@@ -1487,7 +1471,7 @@ function openDrillTransaction(tx: Transaction) {
                 </div>
               </div>
               <div class="quality-row">
-                <span>交易总数</span><strong>{{ store.ledger.transactions.length }}</strong>
+                <span>全账本已提交交易总数</span><strong>{{ store.ledger.transactions.length }}</strong>
               </div>
               <div class="quality-row">
                 <span>支出待分类</span><strong>{{ store.analytics.pendingCount }}</strong>
@@ -1528,7 +1512,7 @@ function openDrillTransaction(tx: Transaction) {
                 <tbody>
                   <tr v-for="batch in [...store.ledger.batches].reverse()" :key="batch.batchId">
                     <td>{{ new Date(batch.createdAt).toLocaleString('zh-CN') }}</td>
-                    <td>{{ batch.batchId.replace(/^file-/, '').slice(0, 12) }}</td>
+                    <td>{{ /^file-[a-f0-9]{64}-[a-f0-9]{12}$/.test(batch.batchId) ? '来源批次' : '历史批次' }} · {{ batch.batchId.replace(/^file-/, '').slice(0, 12) }}</td>
                     <td>{{ batch.count }}</td>
                     <td>{{ batch.duplicateCount }}</td>
                     <td>{{ batch.suspectedCount }}</td>
@@ -1586,7 +1570,7 @@ function openDrillTransaction(tx: Transaction) {
                   <strong>默认币种</strong>
                   <p>不同币种不会自动合并</p>
                 </div>
-                <select v-model="store.ledger.settings.currency" @change="store.filter.currency = store.ledger.settings.currency; store.persist()">
+                <select :value="store.ledger.settings.currency" :disabled="actionSaving.currency" @change="saveAction('currency', () => store.updateSettings({ currency: ($event.target as HTMLSelectElement).value }))">
                   <option>CNY</option>
                   <option>USD</option>
                   <option>HKD</option>
@@ -1622,10 +1606,10 @@ function openDrillTransaction(tx: Transaction) {
           </div>
           <CloudPanel
         /></template>
-        <div v-show="page === 'data'">
-          <PdfImportPanel ref="pdfPanel" :import-error="pdfImportError" :on-import="acceptPdfXlsx" @reset="pdfImportError = ''" />
-          <ImportWizard ref="importWizard" />
-        </div>
+        <section v-show="page === 'data'" class="data-import-area"><div class="section-heading"><h2>导入流水</h2><div class="button-row"><button type="button" :class="{active:importFormat === 'pdf'}" @click="importFormat = 'pdf'">PDF</button><button type="button" :class="{active:importFormat === 'xlsx'}" @click="importFormat = 'xlsx'">Excel</button></div></div>
+          <div v-show="importFormat === 'pdf'"><PdfImportPanel ref="pdfPanel" :import-error="pdfImportError" :on-import="acceptPdfXlsx" @reset="pdfImportError = ''" />
+          </div><ImportWizard ref="importWizard" :show-upload="importFormat === 'xlsx'" />
+        </section>
       </main>
     </div>
     <div v-if="drawerTx" class="drawer-backdrop" tabindex="-1" @keydown.esc="drawerTx = null" @click.self="drawerTx = null">
@@ -1733,6 +1717,7 @@ function openDrillTransaction(tx: Transaction) {
           <button class="icon-button" type="button" aria-label="关闭明细" @click="drillLabel = ''">×</button>
         </div>
         <div class="drawer-body">
+          <div v-if="drillCoverageRows.length"><p>覆盖天数依据（重叠区间按日期并集计算，不重复相加）：</p><p v-for="coverage in drillCoverageRows" :key="coverage.coverageId">{{ coverage.startDate }}—{{ coverage.endDate }} · {{ coverage.currency }}</p></div>
           <p v-if="drillSelection">图表 {{ drillSelection.seriesName }} 数值：{{ store.ledger.settings.privacy ? '••••' : drillSelection.value ?? '—' }}；以下为对应交易/余额依据，比率、余额和覆盖天数不等同于流水金额合计。</p><p>同一全局筛选条件下的关联交易 · {{ drillRows.length }} 笔</p><div class="pagination"><button type="button" :disabled="drillPage <= 1" @click="drillPage--">上一页</button><span>{{ drillPage }} / {{ Math.max(1, Math.ceil(drillRows.length / 100)) }} 页</span><button type="button" :disabled="drillPage * 100 >= drillRows.length" @click="drillPage++">下一页</button></div>
           <button
             v-for="row in drillRows.slice((drillPage - 1) * 100, drillPage * 100)"

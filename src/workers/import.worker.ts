@@ -1,13 +1,13 @@
 import type ExcelJS from 'exceljs'
 import { attachAccountDigests, parseWorkbook, readWorkbook, type ImportPreview } from '../domain/import'
-import type { Ledger } from '../domain/types'
+import type { ImportContext } from '../domain/import'
 
 let workbook: ExcelJS.Workbook | null = null,
   fileHash = '',
   fileName = '',
-  ledger: Ledger
-type Start = { requestId: number; kind: 'start'; file: File; ledger: Ledger; generated?: boolean }
-type Parse = { requestId: number; kind: 'parse'; sheet: string; mapping: Record<string, number>; ledger: Ledger }
+  ledger: ImportContext
+type Start = { requestId: number; kind: 'start'; file: File; ledger: ImportContext; generated?: boolean }
+type Parse = { requestId: number; kind: 'parse'; sheet: string; mapping: Record<string, number>; ledger: ImportContext }
 function headers(sheet: string) {
   const ws = workbook?.getWorksheet(sheet)
   if (!ws) return []

@@ -44,6 +44,7 @@ export function parseMoney(value: unknown, currency: string): Money {
   if (!decimal.isFinite()) throw new Error('金额不是有限数')
   const minor = decimal.mul(new Decimal(10).pow(scale))
   if (!minor.isInteger()) throw new Error(`${currency} 金额超过 ${scale} 位小数精度`)
+  if (minor.abs().toFixed(0).length > 20) throw new Error('金额超过支持的20位最小货币单位上限')
   return { currency, minor: minor.toFixed(0), scale }
 }
 export const moneyDecimal = (v: Money | null | undefined) =>

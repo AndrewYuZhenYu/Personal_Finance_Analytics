@@ -1,6 +1,6 @@
 import { deriveTransactionFacts, effectiveExpenseCategory, needsExpenseCategory } from './transactionFacts'
 import Decimal from 'decimal.js'
-import { datesBetween, monthKey, weekKey, yearKey } from './dates'
+import { datesBetween, daysBetween, monthKey, weekKey, yearKey } from './dates'
 import { moneyDecimal } from './money'
 import { parentCategory } from './categories'
 import { latestBalanceTransaction } from './balances'
@@ -225,7 +225,12 @@ export function aggregate(ledger: Ledger, filter: DateFilter) {
   for (const date of daily.keys()) {
     const key = monthKey(date)
     if (!monthly.has(key)) monthly.set(key, bucket(key))
+    const week = weekKey(date), year = yearKey(date)
+    if (!weekly.has(week)) weekly.set(week,bucket(week))
+    if (!yearly.has(year)) yearly.set(year,bucket(year))
   }
+  const selectedDays = from && to && from <= to ? daysBetween(from,to)+1 : 0
+  const rangeTruncated = selectedDays > 36526
   const orderedDaily = [...daily.values()].sort((a, b) => a.key.localeCompare(b.key))
   for (const b of [...orderedDaily, ...weekly.values(), ...monthly.values(), ...yearly.values()])
     b.net = b.gross
@@ -284,8 +289,10 @@ export function aggregate(ledger: Ledger, filter: DateFilter) {
     refundCount,
     averageTicket: expenseCount ? gross.div(expenseCount) : null,
     median,
-    dailyAverage: confirmedDays ? gross.div(confirmedDays) : null,
+    dailyAverage: selectedDays ? gross.div(selectedDays) : null,
     confirmedDays,
+    selectedDays,
+    rangeTruncated,
     daily: orderedDaily,
     weekly: [...weekly.values()].sort((a, b) => a.key.localeCompare(b.key)),
     monthly: [...monthly.values()].sort((a, b) => a.key.localeCompare(b.key)),

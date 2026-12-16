@@ -1,3 +1,5 @@
+import { completeBatchIds } from '../domain/importVisibility'
+import { captureMetadataBaseline } from '../repositories/metadataState'
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { classifyMany, merchantKeyFor, prepareUserRule, planRuleChanges } from '../domain/categories'
@@ -21,7 +23,7 @@ import type { Batch } from '../domain/types'
 import { moneyDecimal } from '../domain/money'
 import { parseMoney } from '../domain/money'
 import { parseBusinessDate } from '../domain/dates'
-import { transactionFingerprint } from '../domain/import'
+import { importBatchId, transactionFingerprint } from '../domain/import'
 
 export const useLedgerStore = defineStore('ledger', () => {
   const mode = ref<'guest' | 'demo' | 'local' | 'cloud'>(import.meta.env.PROD ? 'guest' : 'demo')
@@ -46,6 +48,7 @@ export const useLedgerStore = defineStore('ledger', () => {
   let session = 0, metadataTasks = 0
   const sessionVersion = ref(0)
   const annotationTasks = new Set<string>()
+  let lastCloudState: 'cache'|'pending'|'synced' = 'cache'
   let deferredAnnotations: Annotation[] | null = null
   const analytics = computed(() => aggregate(ledger.value, filter.value))
   async function switchMode(next: 'guest' | 'demo' | 'local') {
@@ -63,6 +66,7 @@ export const useLedgerStore = defineStore('ledger', () => {
       if (next === 'local') ledger.value = await loadLocal()
       else ledger.value = next === 'demo' ? demoLedger() : emptyLedger()
       mode.value = next
+      localStorage.setItem('pfa-ledger-mode',next)
       filter.value.accountIds = []
       filter.value.currency = ledger.value.settings.currency
     } catch (e) {
@@ -81,6 +85,7 @@ export const useLedgerStore = defineStore('ledger', () => {
     cloudUid.value = uid
     ledger.value = next
     mode.value = 'cloud'
+    localStorage.setItem('pfa-ledger-mode','cloud')
     filter.value.accountIds = []
     filter.value.currency = next.settings.currency
     let allTransactions: Transaction[] = next.transactions,
@@ -96,7 +101,7 @@ export const useLedgerStore = defineStore('ledger', () => {
         if (patch.annotations && annotationTasks.size) { deferredAnnotations = patch.annotations; patch = { ...patch }; delete patch.annotations }
         if (patch.transactions) allTransactions = patch.transactions
         if (patch.batches) allBatches = patch.batches
-        const complete = new Set(allBatches.filter((b) => b.status === 'complete').map((b) => b.batchId))
+        const complete = completeBatchIds(allTransactions,allBatches)
         const visibleTransactions = allTransactions.filter(t => t.batchIds.some(id => complete.has(id)))
         const visibleIds = new Set(visibleTransactions.map(tx => tx.txId))
         Object.assign(ledger.value, patch, {
@@ -104,7 +109,8 @@ export const useLedgerStore = defineStore('ledger', () => {
           ...(!annotationTasks.size ? { annotations: allAnnotations.filter(a => visibleIds.has(a.txId)) } : {}),
           links: allLinks.filter(link => link.txIds.every(id => visibleIds.has(id))),
         })
-        cloudStatus.value =
+        lastCloudState = status
+        cloudStatus.value = annotationTasks.size ? '分类保存中，等待确认' :
           status === 'synced' ? '已同步' : status === 'pending' ? '有待提交写入' : '离线缓存'
         if (status === 'synced') cloudLastSync.value = new Date().toLocaleString('zh-CN')
       },
@@ -116,32 +122,44 @@ export const useLedgerStore = defineStore('ledger', () => {
   }
   async function restoreCloudSession() {
     const { firebaseConfigured, currentCloudUser, loadCloud } = await import('../repositories/cloud')
+    const preferred = localStorage.getItem('pfa-ledger-mode')
+    if (preferred && ['guest','demo','local'].includes(preferred)) { await switchMode(preferred as 'guest'|'demo'|'local'); return }
     if (!firebaseConfigured) return
     try {
       const user = await currentCloudUser()
       if (user && mode.value !== 'cloud') {
         await enterCloud(user.uid, await loadCloud(user.uid))
-        await persist()
       }
     } catch (e) {
       error.value = e instanceof Error ? e.message : '恢复云账本失败'
       cloudStatus.value = '连接失败'
     }
   }
+  async function reconnectCloud() {
+    if (mode.value !== 'cloud' || !cloudUid.value) throw new Error('请先登录云账本')
+    const uid = cloudUid.value
+    const { loadCloud } = await import('../repositories/cloud')
+    const fresh = await loadCloud(uid)
+    if (mode.value === 'cloud' && cloudUid.value === uid) { await enterCloud(uid,fresh); error.value = '' }
+  }
   async function persist() {
-    const target = ledger.value, targetMode = mode.value, uid = cloudUid.value
+    const target = JSON.parse(JSON.stringify(ledger.value)) as Ledger, targetMode = mode.value, uid = cloudUid.value
+    const baseline = captureMetadataBaseline()
     metadataTasks++
     try {
       if (targetMode === 'local') await saveLocal(target)
       if (targetMode === 'cloud' && uid) {
         const { saveCloudMetadata } = await import('../repositories/cloud')
-        await saveCloudMetadata(uid,target)
+        await saveCloudMetadata(uid,target,baseline)
       }
     } finally { metadataTasks-- }
   }
   async function commitImport(preview: ImportPreview, onProgress?: (completed: number, total: number) => void) {
     if (mode.value === 'demo') throw new Error('演示模式不接收真实流水，请切换本地账本')
-    if (ledger.value.batches.some((b) => b.fileHash === preview.fileHash && b.status === 'complete'))
+    const startedSession = session
+    const batchId = await importBatchId(preview)
+    if (startedSession !== session) throw new Error('账本已切换，请重新预检')
+    if (ledger.value.batches.some((b) => b.batchId === batchId && b.status === 'complete'))
       return 0
     if (mode.value === 'cloud') {
       if (!cloudUid.value) throw new Error('尚未登录云账本')
@@ -177,7 +195,6 @@ export const useLedgerStore = defineStore('ledger', () => {
     const selected = preview.rows.filter((r) => r.tx && r.decision === 'keep')
     const duplicates = preview.rows.filter(row => row.tx && row.status === 'duplicate')
     if (!selected.length && !duplicates.length) throw new Error('没有可导入的交易')
-    const batchId = crypto.randomUUID()
     const next = JSON.parse(JSON.stringify(ledger.value)) as Ledger
     for (const account of preview.accounts)
       if (selected.some((r) => r.tx?.accountId === account.accountId)) next.accounts.push(account)
@@ -186,7 +203,14 @@ export const useLedgerStore = defineStore('ledger', () => {
       if (account && !account.sourceAccountKeys.includes(binding.sourceKey))
         account.sourceAccountKeys.push(binding.sourceKey)
     }
-    for (const row of duplicates) { const existing = next.transactions.find(tx => tx.fingerprint === row.tx!.fingerprint); if (existing && !existing.batchIds.includes(batchId)) existing.batchIds.push(batchId) }
+    const duplicateAppearances = new Map<string,number>()
+    for (const row of duplicates) {
+      const fingerprint = row.tx!.fingerprint, occurrence = duplicateAppearances.get(fingerprint) ?? 0
+      duplicateAppearances.set(fingerprint,occurrence+1)
+      const existing = next.transactions.filter(tx=>tx.fingerprint === fingerprint).sort((a,b)=>a.sourceRow-b.sourceRow || a.txId.localeCompare(b.txId))[occurrence]
+      if (existing) { if (!existing.batchIds.includes(batchId)) existing.batchIds.push(batchId) }
+      else { row.status = 'new'; row.decision = 'keep'; selected.push(row) }
+    }
     for (const row of selected) {
       const tx = row.tx!
       tx.batchIds = [batchId]
@@ -212,6 +236,8 @@ export const useLedgerStore = defineStore('ledger', () => {
     txId: string,
     patch: { nature?: Nature; categoryId?: string | null; userNote?: string; tags?: string[] },
   ) {
+    if (patch.userNote !== undefined && patch.userNote.length > 1000) throw new Error('备注不能超过1000字')
+    if (patch.tags && (patch.tags.length > 30 || patch.tags.some(tag=>typeof tag !== 'string'))) throw new Error('标签最多30个，且必须是文字')
     if (annotationTasks.has(txId)) throw new Error('该交易正在保存，请稍后重试')
     const tx = ledger.value.transactions.find(tx => tx.txId === txId)
     if (!tx) throw new Error('交易不存在')
@@ -258,7 +284,7 @@ export const useLedgerStore = defineStore('ledger', () => {
       return result
     } finally {
       for (const c of changes) annotationTasks.delete(c.next.txId)
-      if (session === currentSession && !annotationTasks.size) deferredAnnotations = null
+      if (session === currentSession && !annotationTasks.size) { deferredAnnotations = null; if (mode.value === 'cloud') cloudStatus.value = lastCloudState === 'synced' ? '已同步' : lastCloudState === 'pending' ? '有待提交写入' : '离线缓存' }
     }
   }
   async function applyCategoryBatch(ids: string[], categoryId: string) {
@@ -279,10 +305,10 @@ export const useLedgerStore = defineStore('ledger', () => {
     if (!categoryId) throw new Error('请选择支出类别')
     return applyCategoryBatch(ids, categoryId)
   }
-  async function addRule(rule: Omit<Rule, 'ruleId' | 'version' | 'createdAt' | 'updatedAt'>) {
+  async function addRule(rule: Omit<Rule, 'ruleId' | 'version' | 'createdAt' | 'updatedAt'>, requestedId = crypto.randomUUID()) {
     if (!rule.categoryId) throw new Error('请选择支出类别')
     validateExpenseCategory(rule.categoryId)
-    const next = prepareUserRule(rule,ledger.value.rules,crypto.randomUUID())
+    const next = prepareUserRule(rule,ledger.value.rules,requestedId)
     const previous = ledger.value.rules.find(item=>item.ruleId === next.ruleId)
     ledger.value.rules = [...ledger.value.rules.filter(item => item.ruleId !== next.ruleId), next]
     try { await persist() } catch (error) {
@@ -314,6 +340,7 @@ export const useLedgerStore = defineStore('ledger', () => {
   }
 
   async function addLink(type: Link['type'], ids: string[]) {
+    if (new Set(ids).size !== ids.length) throw new Error('不能关联同一笔交易')
     if (ids.length !== 2) throw new Error('本版每次只能确认两笔关联')
     const txs = ids.map((id) => ledger.value.transactions.find((t) => t.txId === id))
     if (txs.some((x) => !x)) throw new Error('关联交易不存在')
@@ -335,12 +362,20 @@ export const useLedgerStore = defineStore('ledger', () => {
       )
     )
       throw new Error('交易已有确认关联')
+    if (type === 'refund') {
+      const firstMerchant = merchantKeyFor(first,ledger.value.accounts) ?? first.counterpartyName.trim()
+      const secondMerchant = merchantKeyFor(second,ledger.value.accounts) ?? second.counterpartyName.trim()
+      if (!firstMerchant || firstMerchant !== secondMerchant) throw new Error('退款与原支出的商户证据不一致')
+      const refunded = ledger.value.links.filter(link=>link.type === 'refund' && link.status === 'confirmed' && link.txIds[0] === first.txId).flatMap(link=>link.txIds.slice(1)).reduce((sum,id)=>sum.plus(moneyDecimal(ledger.value.transactions.find(tx=>tx.txId === id)?.amount)),moneyDecimal(second.amount))
+      if (refunded.gt(moneyDecimal(first.amount).abs())) throw new Error('累计退款超过原支出金额')
+    }
     const previous = ids.map((id) => {
       const a = ledger.value.annotations.find((x) => x.txId === id)
       return { txId: id, nature: a?.nature ?? 'unknown', categoryId: a?.categoryId ?? null }
     })
+    const linkId = crypto.randomUUID()
     ledger.value.links.push({
-      linkId: crypto.randomUUID(),
+      linkId,
       type,
       txIds: ids,
       status: 'confirmed',
@@ -349,15 +384,16 @@ export const useLedgerStore = defineStore('ledger', () => {
       previous,
     })
     // Auxiliary links do not change direction or expense classification.
-    await persist()
+    try { await persist() } catch (error) { ledger.value.links = ledger.value.links.filter(link=>link.linkId !== linkId); throw error }
   }
   async function removeLink(id: string) {
     const link = ledger.value.links.find((x) => x.linkId === id)
     if (!link) return
+    const oldStatus = link.status, oldRevision = link.revision
     link.status = 'removed'
     link.revision++
     // Removing an auxiliary link leaves existing manual annotations intact.
-    await persist()
+    try { await persist() } catch (error) { link.status = oldStatus; link.revision = oldRevision; throw error }
   }
   async function correctTransaction(
     txId: string,
@@ -369,6 +405,8 @@ export const useLedgerStore = defineStore('ledger', () => {
     if (reason.trim().length < 3) throw new Error('请填写至少三个字的更正原因')
     const tx = ledger.value.transactions.find((t) => t.txId === txId)
     if (!tx) throw new Error('交易不存在')
+    const originalTx = JSON.parse(JSON.stringify(tx)) as Transaction
+    const originalCorrections = [...ledger.value.corrections]
     const before =
       field === 'bookingDate'
         ? tx.bookingDate
@@ -399,7 +437,7 @@ export const useLedgerStore = defineStore('ledger', () => {
       reason: reason.trim(),
       at: new Date().toISOString(),
     })
-    await persist()
+    try { await persist() } catch (error) { Object.assign(tx,originalTx); ledger.value.corrections = originalCorrections; throw error }
   }
   function validateCategoryName(name: string, kind: 'expense' | 'income', parentId: string | null, except = '') {
     const trimmed = name.trim()
@@ -416,6 +454,7 @@ export const useLedgerStore = defineStore('ledger', () => {
   }
   async function addCategory(name: string, kind: 'expense' | 'income', parentId: string | null, color: string) {
     const normalized = validateCategoryName(name, kind, parentId)
+    if (!/^#[0-9a-f]{6}$/i.test(color)) throw new Error('类别颜色格式无效')
     if (parentId && !ledger.value.categories.some(c => c.categoryId === parentId && c.kind === kind && !c.archived)) throw new Error('父类别不存在或已归档')
     const categoryId = `custom-${crypto.randomUUID()}`
     ledger.value.categories.push({ categoryId, parentId, name: normalized, color, kind, order: ledger.value.categories.length, archived: false })
@@ -428,6 +467,13 @@ export const useLedgerStore = defineStore('ledger', () => {
     const before = category.archived
     category.archived = archived
     try { await persist() } catch (error) { category.archived = before; throw error }
+  }
+  async function updateSettings(patch: Partial<Ledger['settings']>) {
+    if (Object.hasOwn(patch,'ownerName') && (annotationTasks.size || importing.value)) throw new Error('分类或入库正在进行，请完成后修改本人姓名')
+    const before = {...ledger.value.settings}, oldCurrency = filter.value.currency
+    Object.assign(ledger.value.settings,patch)
+    if (patch.currency) filter.value.currency = patch.currency
+    try { await persist() } catch (error) { Object.assign(ledger.value.settings,before); filter.value.currency = oldCurrency; throw error }
   }
   async function updateAccount(id: string, patch: { displayName?: string; ownerType?: 'self' | 'other'; active?: boolean }) {
     const account = ledger.value.accounts.find(a => a.accountId === id)
@@ -507,6 +553,7 @@ export const useLedgerStore = defineStore('ledger', () => {
       .map((t) => ({ ...t, batchIds: t.batchIds.filter((b) => b !== id) }))
     next.annotations = next.annotations.filter((a) => !ids.has(a.txId))
     next.links = next.links.filter((l) => !l.txIds.some((x) => ids.has(x)))
+    next.corrections = next.corrections.filter(c=>!ids.has(c.txId))
     next.batches = next.batches.filter((b) => b.batchId !== id)
     await setLedger(next)
   }
@@ -528,6 +575,7 @@ export const useLedgerStore = defineStore('ledger', () => {
     switchMode,
     enterCloud,
     restoreCloudSession,
+    reconnectCloud,
     persist,
     commitImport,
     updateAnnotation,
@@ -545,6 +593,7 @@ export const useLedgerStore = defineStore('ledger', () => {
     mergeCategory,
     updateCategoryStyle,
     updateAccount,
+    updateSettings,
     updateRule,
     disableCoverage,
     setLedger,

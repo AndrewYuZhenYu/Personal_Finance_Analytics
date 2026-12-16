@@ -89,7 +89,65 @@ export function validateBackup(input: unknown): Ledger {
   }
   for (const item of ledger.corrections)
     if (!txIds.has(item.txId)) throw new Error('更正记录引用了不存在的交易')
+  for (const annotation of ledger.annotations) {
+    if (typeof annotation.userNote !== 'string' || !Array.isArray(annotation.tags) || annotation.tags.some(tag=>typeof tag !== 'string') || typeof annotation.manualLocked !== 'boolean') throw new Error('分类备注、标签或锁定状态结构无效')
+    if (!['manual','rule','pending','conflict'].includes(annotation.classificationStatus)) throw new Error('分类状态无效')
+  }
+  for (const category of ledger.categories) if (typeof category.name !== 'string' || !category.name.trim() || !['expense','income'].includes(category.kind) || typeof category.archived !== 'boolean' || !Number.isInteger(category.order)) throw new Error('类别属性无效')
+  for (const rule of ledger.rules) if (!['merchantKey','summary','counterpartyName','channel'].includes(rule.field) || !['exact','includes'].includes(rule.operator) || typeof rule.value !== 'string' || typeof rule.enabled !== 'boolean' || !Number.isInteger(rule.version) || !Number.isInteger(rule.priority) || rule.priority < 0 || rule.priority > 100) throw new Error('规则属性或版本无效')
+  const batchIds = new Set(ledger.batches.map(batch=>batch.batchId))
+  for (const tx of ledger.transactions) if (!tx.batchIds.length || tx.batchIds.some(id=>!batchIds.has(id))) throw new Error('交易来源批次引用无效')
+  for (const category of ledger.categories) {
+    const visited = new Set<string>(), chain = [category]
+    while (chain.length) { const item = chain.pop()!; if (visited.has(item.categoryId)) throw new Error('类别父子存在循环'); visited.add(item.categoryId); if (item.parentId) { const parent = ledger.categories.find(c=>c.categoryId === item.parentId && c.kind === item.kind); if (!parent) throw new Error('类别父级引用无效'); chain.push(parent) } }
+  }
+  for (const rule of ledger.rules) if (rule.categoryId && !categoryIds.has(rule.categoryId)) throw new Error('规则引用不存在的类别')
+  if (ledger.settings.ownerName !== undefined && (typeof ledger.settings.ownerName !== 'string' || ledger.settings.ownerName.length > 80)) throw new Error('本人姓名设置无效')
   return ledger
+}
+export function planBackupMerge(current: Ledger, source: Ledger): { ledger: Ledger; conflicts: string[] } {
+  const next = JSON.parse(JSON.stringify(current)) as Ledger
+  const incoming = JSON.parse(JSON.stringify(source)) as Ledger
+  const conflicts: string[] = [], mapping = new Map<string,string>()
+  const equivalent = (a:unknown,b:unknown) => JSON.stringify(a) === JSON.stringify(b)
+  for (const account of incoming.accounts) {
+    const old = next.accounts.find(a=>a.accountId === account.accountId)
+    if (old && old.bankName !== account.bankName) conflicts.push(`账户同ID银行不一致：${account.accountId}`)
+    else if (!old) next.accounts.push(account)
+    else old.sourceAccountKeys = [...new Set([...old.sourceAccountKeys,...account.sourceAccountKeys])]
+  }
+  const byFingerprint = new Map<string,Transaction[]>()
+  for (const tx of next.transactions) { const list = byFingerprint.get(tx.fingerprint) ?? []; list.push(tx); byFingerprint.set(tx.fingerprint,list) }
+  const appearances = new Map<string,number>()
+  for (const tx of incoming.transactions) {
+    const count = (appearances.get(tx.fingerprint) ?? 0)+1; appearances.set(tx.fingerprint,count)
+    const sameId = next.transactions.find(old=>old.txId === tx.txId)
+    const strong = !!(tx.reference || (tx.transactionTime && tx.balance))
+    const identical = byFingerprint.get(tx.fingerprint)?.[count-1]
+    if (sameId && sameId.fingerprint !== tx.fingerprint) { conflicts.push(`交易同ID事实不一致：${tx.txId}`); continue }
+    if (!sameId && identical && !strong) { conflicts.push(`弱身份重复需人工核对：${tx.txId}`); continue }
+    const old = sameId ?? (strong ? identical : undefined)
+    if (old) { mapping.set(tx.txId,old.txId); old.batchIds = [...new Set([...old.batchIds,...tx.batchIds])] }
+    else { next.transactions.push(tx); mapping.set(tx.txId,tx.txId) }
+  }
+  for (const annotation of incoming.annotations) {
+    annotation.txId = mapping.get(annotation.txId) ?? annotation.txId
+    const old = next.annotations.find(a=>a.txId === annotation.txId)
+    if (!old) next.annotations.push(annotation)
+    else {
+      const content = (value:typeof annotation) => Object.fromEntries(Object.entries(value).filter(([key])=>!['updatedAt','revision'].includes(key)))
+      if (!equivalent(content(old),content(annotation))) conflicts.push(`分类/备注存在版本冲突，当前rev${old.revision}，备份rev${annotation.revision}：${annotation.txId}`)
+    }
+  }
+  for (const link of incoming.links) { link.txIds = link.txIds.map(id=>mapping.get(id) ?? id); if (link.previous) link.previous = link.previous.map(a=>({...a,txId:mapping.get(a.txId) ?? a.txId})) }
+  for (const correction of incoming.corrections) correction.txId = mapping.get(correction.txId) ?? correction.txId
+  const merge = <T extends { [key:string]: unknown }>(target:T[], values:T[], id:string) => {
+    for (const value of values) { const old = target.find(item=>item[id] === value[id]); if (!old) target.push(value); else if (!equivalent(old,value)) conflicts.push(`元数据内容冲突（${id}）：${String(value[id])}`) }
+  }
+  // Existing category edits remain authoritative; incompatible kinds/parents conflict.
+  for (const category of incoming.categories) { const old = next.categories.find(c=>c.categoryId === category.categoryId); if (!old) next.categories.push(category); else if (old.kind !== category.kind || old.parentId !== category.parentId) conflicts.push(`类别结构冲突：${category.categoryId}`) }
+  merge(next.rules,incoming.rules,'ruleId'); merge(next.links,incoming.links,'linkId'); merge(next.batches,incoming.batches,'batchId'); merge(next.coverage,incoming.coverage,'coverageId'); merge(next.corrections,incoming.corrections,'correctionId')
+  return {ledger:next,conflicts}
 }
 export function backupBlob(ledger: Ledger): Blob {
   return new Blob([JSON.stringify({ ...ledger, backupInfo: { createdAt: new Date().toISOString(), schemaVersion: ledger.schemaVersion, completeness: '当前已加载且已提交的交易视图，未完成批次不含原始交易', source: 'Personal Finance Analytics' } }, null, 2)], { type: 'application/json' })

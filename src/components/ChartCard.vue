@@ -17,6 +17,7 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ point: [selection: ChartSelection] }>()
 const definition = computed(() => chartRegistry.find((x) => x.id === props.id)!)
+const ranked = computed(()=> ['C14','C15','C29','C30','C31','C32','C49'].includes(props.id))
 const displayTitle = computed(() => props.id === 'C10' ? `${props.analytics.monthly.at(-1)?.key ?? ''} 选中范围累计支出` : props.id === 'C12' ? `${props.analytics.yearly.at(-1)?.key ?? ''} 选中范围累计支出` : definition.value.title)
 const data = computed(() => chartDataset(props.id, props.analytics, props.ledger, props.filter))
 const seriesColumns = computed(() => [...new Set(data.value.rows.flatMap(row => Object.keys(row.series ?? {})))])
@@ -146,7 +147,7 @@ watch(
 )
 onMounted(() => {
   if (element.value) {
-    visibleObserver = new IntersectionObserver(entries => { visible.value = entries.some(entry => entry.isIntersecting); if (visible.value) render() }, { rootMargin: '200px' })
+    visibleObserver = new IntersectionObserver(entries => { visible.value = entries.some(entry => entry.isIntersecting); if (visible.value) render(); else if (instance && !full.value) { zoomState = (instance.getOption() as {dataZoom?:unknown}).dataZoom ?? zoomState; instance.dispose(); instance = null; instanceTheme = null } }, { rootMargin: '200px' })
     visibleObserver.observe(element.value)
     observer = new ResizeObserver(() => instance?.resize())
     observer.observe(element.value)
@@ -188,7 +189,7 @@ function exportCsv() {
     <header class="chart-head">
       <div>
         <div class="chart-eyebrow">{{ definition.shape }} · {{ filter.currency }}</div>
-        <h3>{{ displayTitle }}</h3>
+        <h3>{{ displayTitle }}{{ ranked ? (id === 'C29' ? '（前10项）' : '（前12项）') : '' }}</h3>
         <p>{{ definition.description }}</p>
       </div>
       <div class="chart-actions">
@@ -232,7 +233,7 @@ function exportCsv() {
       role="img"
       :aria-label="`${definition.title}，${definition.description}`"
     ></div>
-    <div v-if="showTable && !privacy" class="chart-table-wrap">
+    <div v-if="showTable && !privacy" class="chart-table-wrap"><p v-if="ranked">表格展示当前数据集全部项目；图形展示标题所示前N项。</p>
       <table>
         <thead>
           <tr>

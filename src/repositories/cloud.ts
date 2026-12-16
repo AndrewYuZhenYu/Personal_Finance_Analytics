@@ -1,3 +1,6 @@
+import { completeBatchIds } from '../domain/importVisibility'
+import { cloudTransactionError } from '../domain/cloudContract'
+import { metadataCache } from './metadataState'
 import { initializeApp, getApps, type FirebaseApp } from 'firebase/app'
 import {
   getAuth,
@@ -30,7 +33,7 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore'
 import { emptyLedger } from '../fixtures/demo'
-import { sha256, transactionFingerprint, type ImportPreview } from '../domain/import'
+import { importBatchId, sha256, transactionFingerprint, type ImportPreview } from '../domain/import'
 import { classifyMany, ensureSevenCategories } from '../domain/categories'
 import type { Annotation, Ledger, Transaction } from '../domain/types'
 import { SCHEMA_VERSION } from '../domain/types'
@@ -50,7 +53,7 @@ export function cloudCacheTrusted(): boolean {
 export function setCloudCacheTrusted(trusted: boolean): void {
   localStorage.setItem(cachePreferenceKey, String(trusted))
 }
-const metadataCache = new Map<string, string>()
+
 function stable(value: unknown): string {
   const sort = (v: unknown): unknown =>
     Array.isArray(v)
@@ -169,7 +172,7 @@ export async function loadCloud(uid: string, trusted = cloudCacheTrusted()): Pro
   result.batches = values[6] as Ledger['batches']
   result.coverage = values[7] as Ledger['coverage']
   result.settings = (values[8][0] as Ledger['settings']) ?? result.settings
-  const completed = new Set(result.batches.filter((b) => b.status === 'complete').map((b) => b.batchId))
+  const completed = completeBatchIds(result.transactions,result.batches)
   result.transactions = result.transactions.filter((t) => t.batchIds.some((id) => completed.has(id)))
   const visibleIds = new Set(result.transactions.map(tx => tx.txId))
   result.annotations = result.annotations.filter(a => visibleIds.has(a.txId))
@@ -236,9 +239,12 @@ export async function commitCloudImport(
   const { db } = initFirebase()
   const rows = preview.rows.filter((r) => r.tx && (r.decision === 'keep' || r.status === 'duplicate'))
   if (!rows.length) throw new Error('没有可导入的交易')
+  for (const row of rows) { const error = cloudTransactionError(row.tx!); if (error) throw new Error(`第${row.sourceRow}行：${error}`) }
   const planHash = await sha256(new TextEncoder().encode(stable({ sheet: preview.selectedSheet, rows: preview.rows.map(row => ({ sourceRow: row.sourceRow, decision: row.decision, original: row.original, parsed: row.tx ? { date: row.tx.bookingDate, time: row.tx.transactionTime, currency: row.tx.currency, amount: row.tx.amount, balance: row.tx.balance, summary: row.tx.summary, counterparty: row.tx.counterpartyName, reference: row.tx.reference } : null })) })).buffer)
-  const batchId = `file-${preview.fileHash}`,
-    batchRef = doc(db, 'users', uid, 'importBatches', batchId)
+  let batchId = await importBatchId(preview)
+  const currentBatch = await getDoc(doc(db,'users',uid,'importBatches',batchId))
+  if (!currentBatch.exists()) { const legacy = await getDoc(doc(db,'users',uid,'importBatches',`file-${preview.fileHash}`)); if (legacy.exists() && legacy.data().status !== 'complete') batchId = legacy.id }
+  const batchRef = doc(db,'users',uid,'importBatches',batchId)
   const resumed = await runTransaction(db, async (transaction) => {
     const prior = await transaction.get(batchRef)
     if (prior.data()?.planHash && prior.data()?.planHash !== planHash) throw new Error('此中断批次的工作表、映射或选择已改变，请恢复原处理计划后重试')
@@ -282,6 +288,7 @@ export async function commitCloudImport(
         row.tx.fingerprint = transactionFingerprint(row.tx)
       }
     }
+    for (const account of preview.accounts) { const target = accountIds.get(account.accountId); if (target) for (const sourceKey of account.sourceAccountKeys) preview.bindings.push({sourceBank:account.bankName,sourceKey,accountId:target}) }
     preview.accounts = preview.accounts.filter((account) => !accountIds.has(account.accountId))
     for (const snapshot of partial.docs) { const previous = snapshot.data() as Transaction; const current = (previous.batchIds[0] !== batchId ? preview.rows.find(row => row.tx?.fingerprint === previous.fingerprint) : rowsBySource.get(previous.sourceRow))?.tx; if (!current || current.fingerprint !== previous.fingerprint) throw new Error('旧中断批次与当前文件/映射不一致，已停止恢复') }
     await setDoc(batchRef, { planHash }, { merge: true })
@@ -305,18 +312,21 @@ export async function commitCloudImport(
   let added = 0, duplicates = 0,
     total = 0,
     lastCheckpoint = 0
+  const occurrenceCounts = new Map<string,number>()
+  const occurrences = rows.map(row=>{ const count = (occurrenceCounts.get(row.tx!.fingerprint) ?? 0)+1; occurrenceCounts.set(row.tx!.fingerprint,count); return count })
   const plans = await Promise.all(rows.map(async (row, index) => {
     const tx = row.tx!
     const strong = Boolean(tx.reference || (tx.transactionTime && tx.balance))
-    const key = strong ? await sha256(new TextEncoder().encode(`${tx.fingerprint}:1`).buffer) : null
+    const key = strong ? await sha256(new TextEncoder().encode(`${tx.fingerprint}:${occurrences[index]}`).buffer) : null
     const txId = await sha256(new TextEncoder().encode(`${preview.fileHash}:${preview.selectedSheet}:${row.sourceRow}`).buffer)
-    const known = row.status === 'duplicate' ? context.transactions.find(existing => existing.fingerprint === tx.fingerprint) : undefined
+    const known = row.status === 'duplicate' ? context.transactions.filter(existing => existing.fingerprint === tx.fingerprint).sort((a,b)=>a.sourceRow-b.sourceRow || a.txId.localeCompare(b.txId))[occurrences[index]! - 1] : undefined
     return { tx, txId, knownRef: known ? doc(db,'users',uid,'transactions',known.txId) : null, identityRef: key ? doc(db, 'users', uid, 'fingerprints', key) : null, txRef: doc(db, 'users', uid, 'transactions', txId), annotation: { ...predictions[index], txId }, safe: cleanTx({ ...tx, txId, batchIds: [batchId] }) }
   }))
   // Bounded transactions: all identity, row and owning-batch reads precede writes.
   for (let start = 0; start < plans.length; start += 40) {
     const chunk = plans.slice(start, start + 40)
-    const outcome = await runTransaction(db, async transaction => {
+    let outcome: {created:number;existing:number;duplicate:number}
+    try { outcome = await runTransaction(db, async transaction => {
       const states = await Promise.all(chunk.map(async plan => ({ plan, prior: plan.identityRef ? await transaction.get(plan.identityRef) : null, existing: await transaction.get(plan.txRef), known: plan.knownRef ? await transaction.get(plan.knownRef) : null })))
       const owners = await Promise.all(states.map(async state => {
         if (state.existing.exists() || (!state.prior?.exists() && !state.known?.exists())) return null
@@ -354,6 +364,7 @@ export async function commitCloudImport(
       }
       return { created, existing, duplicate }
     })
+    } catch (error) { throw new Error(`导入未完成：此前已确认新增${added}笔、本批已有${total}笔；当前分块需重连核对后恢复。${error instanceof Error ? error.message : '网络错误'}`) }
     added += outcome.created; total += outcome.created + outcome.existing; duplicates += outcome.duplicate
     onProgress?.(Math.min(start + 40, plans.length), plans.length)
     if (total - lastCheckpoint >= 100) { await setDoc(batchRef, { count: total }, { merge: true }); lastCheckpoint = total }
@@ -382,6 +393,9 @@ export async function updateCloudAnnotations(uid: string, changes: AnnotationCha
       const outcome = await runTransaction(db, async transaction => {
         const refs = chunk.map(change => doc(db, 'users', uid, 'annotations', change.next.txId))
         const snapshots = await Promise.all(refs.map(ref => transaction.get(ref)))
+        const changedCategories = [...new Set(chunk.filter((change,index)=>change.next.categoryId && snapshots[index]!.data()?.categoryId !== change.next.categoryId).map(change=>change.next.categoryId!))]
+        const categories = await Promise.all(changedCategories.map(id=>transaction.get(doc(db,'users',uid,'categories',id))))
+        if (categories.some(snapshot=>!snapshot.exists() || snapshot.data()?.kind !== 'expense' || snapshot.data()?.archived)) throw new Error('目标支出类别已不存在或已归档，请重新选择')
         const succeeded: string[] = [], conflicts: string[] = []
         chunk.forEach((change, index) => {
           if ((snapshots[index]!.data()?.revision ?? 0) !== change.expectedRevision) conflicts.push(change.next.txId)
@@ -440,7 +454,7 @@ export async function removeCloudBatch(uid: string, batchId: string): Promise<vo
   }
   await deleteDoc(batchRef)
 }
-export async function saveCloudMetadata(uid: string, ledger: Ledger) {
+export async function saveCloudMetadata(uid: string, ledger: Ledger, baseline: ReadonlyMap<string,string> = new Map(metadataCache)) {
   const { db } = initFirebase()
   const all: [string, string, unknown][] = []
   for (const a of ledger.accounts)
@@ -455,11 +469,11 @@ export async function saveCloudMetadata(uid: string, ledger: Ledger) {
   for (const c of ledger.coverage) all.push(['coverage', c.coverageId, c])
   all.push(['settings', 'main', ledger.settings])
   // Freeze values and their observed base before the first asynchronous read.
-  const operations = all.map(([collectionName, id, value]) => ({ collectionName, id, value: JSON.parse(JSON.stringify(value)), expected: metadataCache.get(`${uid}/${collectionName}/${id}`) }))
+  const operations = all.map(([collectionName, id, value]) => ({ collectionName, id, value: JSON.parse(JSON.stringify(value)), expected: baseline.get(`${uid}/${collectionName}/${id}`) }))
     .filter(op => op.expected !== stable(op.value))
   for (let i = 0; i < operations.length; i += 50) {
     const chunk = operations.slice(i, i + 50)
-    await runTransaction(db, async transaction => {
+    try { await runTransaction(db, async transaction => {
       const refs = chunk.map(op => doc(db, 'users', uid, op.collectionName, op.id))
       const snapshots = await Promise.all(refs.map(ref => transaction.get(ref)))
       for (const [index, op] of chunk.entries()) {
@@ -468,6 +482,7 @@ export async function saveCloudMetadata(uid: string, ledger: Ledger) {
       }
       for (const [index, op] of chunk.entries()) if (stable(snapshots[index]!.data()) !== stable(op.value)) transaction.set(refs[index]!, op.value)
     })
+    } catch (error) { throw new Error(`元数据保存未完成：此前已确认${i}项，当前及后续${operations.length-i}项需核对/重试；${error instanceof Error ? error.message : '网络错误'}`) }
     for (const op of chunk) metadataCache.set(`${uid}/${op.collectionName}/${op.id}`, stable(op.value))
   }
 }

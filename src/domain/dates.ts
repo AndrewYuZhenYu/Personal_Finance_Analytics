@@ -35,7 +35,7 @@ export function daysBetween(from: string, to: string): number {
   return Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86400000)
 }
 export function datesBetween(from: string, to: string): string[] {
-  if (!validDate(from) || !validDate(to) || from > to || daysBetween(from, to) > 3660) return []
+  if (!validDate(from) || !validDate(to) || from > to || daysBetween(from, to) > 36525) return []
   return Array.from({ length: daysBetween(from, to) + 1 }, (_, i) => addDays(from, i))
 }
 export const monthKey = (date: string) => date.slice(0, 7)

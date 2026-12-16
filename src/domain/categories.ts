@@ -67,7 +67,7 @@ export function classifyMany(transactions: Transaction[], accounts: Account[], r
       txId: tx.txId, nature: facts.ownTransfer ? 'internal_transfer' : facts.direction === 'inflow' ? 'income' : facts.direction === 'outflow' ? 'expense' : 'adjustment',
       categoryId: conflict ? null : categoryId, userNote: '', tags: [], classificationStatus: conflict ? 'conflict' : categoryId ? 'rule' : 'pending',
       confidenceTier: categoryId && !conflict ? '高' : '未确认',
-      reason: conflict ? '同优先级规则类别冲突，请人工选择' : rule ? `用户规则「${rule.value}」` : result.evidence,
+      reason: (conflict ? '同优先级规则类别冲突，请人工选择' : rule ? `用户规则「${rule.value}」` : result.evidence).slice(0,300),
       ruleId: rule?.ruleId ?? null, ruleVersion: rule?.version ?? null, manualLocked: false, revision: 1,
       updatedAt: new Date().toISOString(), merchantKey: result.merchantKey && result.merchantKey.length <= 200 ? result.merchantKey : null,
       merchantEvidence: result.merchantEvidence, suggestedCategoryId: result.suggestedCategory && valid.has(result.suggestedCategory) ? result.suggestedCategory : null,
@@ -88,6 +88,8 @@ export function parentCategory(id: string | null, categories: Category[]): strin
 export function prepareUserRule(input: Omit<Rule,'ruleId'|'version'|'createdAt'|'updatedAt'>, existing: Rule[], newId: string): Rule {
   const value = input.field === 'merchantKey' ? normalizeMerchantRule(input.value) : input.value.trim()
   if (!value) throw new Error('需要明确商户或匹配文字，不能只用支付机构建立规则')
+  if (value.length > 100) throw new Error('规则匹配文字不能超过100字')
+  if (!Number.isInteger(input.priority) || input.priority < 0 || input.priority > 100) throw new Error('优先级需要0至100的整数')
   const operator = input.field === 'merchantKey' ? 'exact' : input.operator
   const previous = existing.find(rule => rule.field === input.field && rule.operator === operator && rule.value.toLowerCase() === value.toLowerCase())
   const now = new Date().toISOString()
