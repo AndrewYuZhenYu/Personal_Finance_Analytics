@@ -92,7 +92,7 @@ export function validateBackup(input: unknown): Ledger {
   return ledger
 }
 export function backupBlob(ledger: Ledger): Blob {
-  return new Blob([JSON.stringify(ledger, null, 2)], { type: 'application/json' })
+  return new Blob([JSON.stringify({ ...ledger, backupInfo: { createdAt: new Date().toISOString(), schemaVersion: ledger.schemaVersion, completeness: '当前已加载且已提交的交易视图，未完成批次不含原始交易', source: 'Personal Finance Analytics' } }, null, 2)], { type: 'application/json' })
 }
 export function downloadBlob(blob: Blob, name: string) {
   const url = URL.createObjectURL(blob)
@@ -130,7 +130,7 @@ export function exportCsv(transactions: Transaction[]): Blob {
       tx.counterpartyName,
       tx.reference,
     ]
-      .map(quote)
+      .map((value, index) => [4, 5].includes(index) ? value : quote(value))
       .join(','),
   )
   return new Blob(['\uFEFF', headers.map(quote).join(','), '\n', rows.join('\n')], {
@@ -145,6 +145,10 @@ export async function exportStandardXlsx(
   const workbook = new ExcelJS.Workbook()
   const sheet = workbook.addWorksheet('交易总表')
   sheet.addRow([...STANDARD_HEADERS])
+  sheet.views = [{ state: 'frozen', ySplit: 1 }]
+  sheet.autoFilter = 'A1:U1'
+  sheet.getRow(1).height = 27
+  sheet.columns.forEach((column, index) => { column.width = [12, 12, 16, 24, 8, 16, 16, 30, 24, 24, 24, 24, 16, 36, 24, 24, 30, 30, 24, 16, 30][index] })
   const excelMoney = (v: Transaction['amount']) => {
     const text = moneyDecimal(v).toString()
     return text.replace(/[^0-9]/g, '').length > 15 ? text : Number(text)
@@ -154,27 +158,32 @@ export async function exportStandardXlsx(
     sheet.addRow([
       tx.bookingDate,
       tx.transactionTime ?? '',
-      safeCell(account?.bankName ?? ''),
-      safeCell(account?.sourceAccountKeys[0] ?? ''),
+      (account?.bankName ?? ''),
+      (account?.sourceAccountKeys[0] ?? ''),
       tx.currency,
       excelMoney(tx.amount),
       tx.balance ? excelMoney(tx.balance) : null,
-      safeCell(tx.summary),
-      safeCell(tx.counterpartyName),
-      safeCell(tx.counterpartyIdentifier),
-      safeCell(tx.counterpartyBank),
-      safeCell(tx.reference),
-      safeCell(tx.channel),
-      safeCell(tx.sourceRemark),
-      safeCell(tx.sourceDateTimeText),
-      safeCell(tx.legacyCounterparty),
-      safeCell(tx.extraFields),
-      safeCell(tx.rawColumns),
-      safeCell(tx.provenance),
-      safeCell(tx.sourceReviewStatus),
-      safeCell(tx.sourceReviewNote),
+      (tx.summary),
+      (tx.counterpartyName),
+      (tx.counterpartyIdentifier),
+      (tx.counterpartyBank),
+      (tx.reference),
+      (tx.channel),
+      (tx.sourceRemark),
+      (tx.sourceDateTimeText),
+      (tx.legacyCounterparty),
+      (tx.extraFields),
+      (tx.rawColumns),
+      (tx.provenance),
+      (tx.sourceReviewStatus),
+      (tx.sourceReviewNote),
     ])
   }
+  sheet.eachRow((row, index) => {
+    if (index > 1) row.height = 21
+    row.eachCell(cell => { cell.alignment = { vertical: 'middle', wrapText: false } })
+    for (const col of [4, 10, 12]) row.getCell(col).numFmt = '@'
+  })
   for (const c of [16, 17, 18]) sheet.getColumn(c).hidden = true
   const buffer = await workbook.xlsx.writeBuffer()
   return new Blob([buffer as ArrayBuffer], {

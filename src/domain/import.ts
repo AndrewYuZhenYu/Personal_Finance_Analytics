@@ -141,8 +141,9 @@ export function matchImportRows(rows: PreviewRow[], ledger: Ledger): PreviewRow[
     const matched = strong
       ? (existing.get(tx.fingerprint) ?? 0) > 0 || count > 1
       : count <= (existing.get(tx.fingerprint) ?? 0)
-    row.status = matched ? 'duplicate' : 'new'
-    row.decision = matched ? 'skip' : 'keep'
+    const suspected = !strong && (matched || count > 1)
+    row.status = suspected ? 'suspected' : matched ? 'duplicate' : 'new'
+    row.decision = suspected ? 'pending' : matched ? 'skip' : 'keep'
   }
   return rows
 }

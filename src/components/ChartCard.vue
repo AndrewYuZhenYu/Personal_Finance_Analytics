@@ -17,6 +17,7 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ point: [label: string] }>()
 const definition = computed(() => chartRegistry.find((x) => x.id === props.id)!)
+const displayTitle = computed(() => props.id === 'C10' ? `${props.analytics.monthly.at(-1)?.key ?? ''} 选中范围累计支出` : props.id === 'C12' ? `${props.analytics.yearly.at(-1)?.key ?? ''} 选中范围累计支出` : definition.value.title)
 const data = computed(() => chartDataset(props.id, props.analytics, props.ledger, props.filter))
 const element = ref<HTMLDivElement | null>(null)
 const full = ref(false),
@@ -25,6 +26,9 @@ const full = ref(false),
 const hasAxes = computed(() => Boolean(data.value.option?.xAxis && data.value.option?.yAxis))
 let instance: echarts.ECharts | null = null
 let observer: ResizeObserver | null = null
+let visibleObserver: IntersectionObserver | null = null
+const visible = ref(false)
+let zoomState: unknown = null
 let instanceTheme: 'light' | 'dark' | null = null
 const darkColors: Record<string, string> = {
   '#4175b5': '#73a4e2',
@@ -74,9 +78,9 @@ function interactiveOption(option: echarts.EChartsOption): echarts.EChartsOption
             {
               type: 'inside' as const,
               xAxisIndex: 0,
-              zoomOnMouseWheel: true,
+              zoomOnMouseWheel: 'ctrl' as const,
               moveOnMouseMove: true,
-              moveOnMouseWheel: true,
+              moveOnMouseWheel: false,
               filterMode: 'none' as const,
             },
             { type: 'slider' as const, xAxisIndex: 0, height: 17, bottom: 7, filterMode: 'none' as const },
@@ -87,9 +91,9 @@ function interactiveOption(option: echarts.EChartsOption): echarts.EChartsOption
             {
               type: 'inside' as const,
               yAxisIndex: 0,
-              zoomOnMouseWheel: true,
+              zoomOnMouseWheel: 'ctrl' as const,
               moveOnMouseMove: true,
-              moveOnMouseWheel: true,
+              moveOnMouseWheel: false,
               filterMode: 'none' as const,
             },
             { type: 'slider' as const, yAxisIndex: 0, width: 17, right: 5, filterMode: 'none' as const },
@@ -99,9 +103,12 @@ function interactiveOption(option: echarts.EChartsOption): echarts.EChartsOption
   }
 }
 function resetZoom() {
+  zoomState = null
+  instance?.dispatchAction({ type: 'dataZoom', start: 0, end: 100 })
   render()
 }
 function render() {
+  if (!visible.value && !full.value) return
   if (!element.value || !data.value.option || props.privacy) {
     instance?.dispose()
     instance = null
@@ -118,7 +125,9 @@ function render() {
     instanceTheme = theme
     instance.on('click', (p) => emit('point', String(p.name ?? '')))
   }
+  if (instance) zoomState = (instance.getOption() as { dataZoom?: unknown }).dataZoom ?? zoomState
   const option = interactiveOption(data.value.option)
+  if (zoomState) option.dataZoom = zoomState as echarts.EChartsOption['dataZoom']
   instance.setOption(theme === 'dark' ? darkOption(option) : option, { notMerge: true })
   nextTick(() => instance?.resize())
 }
@@ -130,13 +139,15 @@ watch(
   },
 )
 onMounted(() => {
-  render()
   if (element.value) {
+    visibleObserver = new IntersectionObserver(entries => { visible.value = entries.some(entry => entry.isIntersecting); if (visible.value) render() }, { rootMargin: '200px' })
+    visibleObserver.observe(element.value)
     observer = new ResizeObserver(() => instance?.resize())
     observer.observe(element.value)
   }
 })
 onBeforeUnmount(() => {
+  visibleObserver?.disconnect()
   observer?.disconnect()
   instance?.dispose()
 })
@@ -153,10 +164,11 @@ function exportPng() {
   a.click()
 }
 function exportCsv() {
+  if (props.privacy) return
   const quote = (s: string) => `"${safeCell(s).replace(/"/g, '""')}"`
   const lines = [
     '标签,数值,说明',
-    ...data.value.rows.map((x) => [x.label, String(x.value), x.extra ?? ''].map(quote).join(',')),
+    ...data.value.rows.map((x) => [quote(x.label), Number.isFinite(x.value) ? String(x.value) : '', quote(x.extra ?? '')].join(',')),
   ]
   downloadBlob(
     new Blob(['\uFEFF', lines.join('\n')], { type: 'text/csv;charset=utf-8' }),
@@ -166,15 +178,15 @@ function exportCsv() {
 </script>
 
 <template>
-  <article class="chart-card" :class="{ 'chart-fullscreen': full, compact }" :aria-label="definition.title">
+  <article tabindex="-1" @keydown.esc="full = false" class="chart-card" :class="{ 'chart-fullscreen': full, compact }" :aria-label="definition.title">
     <header class="chart-head">
       <div>
-        <div class="chart-eyebrow">{{ id }} · {{ definition.shape }} · {{ definition.priority }}</div>
-        <h3>{{ definition.title }}</h3>
+        <div class="chart-eyebrow">{{ definition.shape }} · {{ filter.currency }}</div>
+        <h3>{{ displayTitle }}</h3>
         <p>{{ definition.description }}</p>
       </div>
       <div class="chart-actions">
-        <select v-if="hasAxes" v-model="zoomAxis" aria-label="拖动缩放方向" title="拖动平移、滚轮缩放">
+        <select v-if="hasAxes" v-model="zoomAxis" aria-label="拖动缩放方向" title="拖动平移，Ctrl加滚轮缩放">
           <option value="x">横向</option>
           <option value="y">纵向</option>
           <option value="both">双轴</option>

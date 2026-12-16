@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import Decimal from 'decimal.js'
-import { STANDARD_HEADERS, type ImportPreview } from '../domain/import'
+import { STANDARD_HEADERS, bindPreviewAccount, type ImportPreview } from '../domain/import'
 import { moneyDecimal, formatAmount } from '../domain/money'
 import { useLedgerStore } from '../stores/ledger'
 
@@ -23,6 +23,21 @@ const generated = ref(false)
 const autoCommit = ref(false)
 let worker: Worker | null = null,
   timer: ReturnType<typeof setTimeout> | null = null
+let requestId = 0
+let settleGenerated: ((result: string) => void) | null = null
+const committing = ref(false), previewPage = ref(1), previewStatus = ref('')
+const bindingTargets = ref<Record<string, string>>({})
+const visibleRows = computed(() => (preview.value?.rows ?? []).filter(row => !previewStatus.value || row.status === previewStatus.value))
+const previewPages = computed(() => Math.max(1, Math.ceil(visibleRows.value.length / 100)))
+watch(previewStatus, () => { previewPage.value = 1 })
+function bindAccount(id: string) {
+  try { if (preview.value) bindPreviewAccount(preview.value, id, bindingTargets.value[id], store.ledger) }
+  catch (error) { message.value = error instanceof Error ? error.message : '账户绑定失败' }
+}
+function decideSuspected(decision: 'keep' | 'skip') {
+  for (const row of preview.value?.rows ?? []) if (row.status === 'suspected') row.decision = decision
+}
+function settle(result: string) { settleGenerated?.(result); settleGenerated = null }
 const counts = computed(() => ({
   new: preview.value?.rows.filter((r) => r.status === 'new').length ?? 0,
   duplicate: preview.value?.rows.filter((r) => r.status === 'duplicate').length ?? 0,
@@ -60,24 +75,16 @@ const summary = computed(() => {
   }
   return [...map].map(([key, value]) => ({ key, ...value }))
 })
+function appendFiles(incoming: File[]) {
+  if (loading.value || committing.value) { message.value = '任务处理中，请完成后追加文件'; return }
+  files.value.push(...incoming.filter(file => /\.xlsx$/i.test(file.name)))
+  if (step.value >= 3 && index.value >= files.value.length - incoming.length - 1) gotoNext()
+}
 function selectFiles(event: Event) {
   const input = event.target as HTMLInputElement
-  files.value = Array.from(input.files ?? [])
-  index.value = 0
-  step.value = 0
-  message.value = ''
-  preview.value = null
-  generated.value = false
-  autoCommit.value = false
+  appendFiles(Array.from(input.files ?? [])); input.value = ''
 }
-function dropFiles(event: DragEvent) {
-  files.value = Array.from(event.dataTransfer?.files ?? [])
-  index.value = 0
-  step.value = 0
-  preview.value = null
-  generated.value = false
-  autoCommit.value = false
-}
+function dropFiles(event: DragEvent) { appendFiles(Array.from(event.dataTransfer?.files ?? [])) }
 function stopWorker() {
   worker?.terminate()
   worker = null
@@ -88,20 +95,26 @@ function stopWorker() {
   loading.value = false
 }
 function cancelParsing() {
-  stopWorker()
+  requestId++; preview.value = null; autoCommit.value = false; settle('解析已取消'); stopWorker()
   message.value = '已取消解析'
 }
 function resetWizard() {
-  files.value = []
-  step.value = 0
+  if (committing.value) return
+  requestId++; stopWorker(); settle('任务已清空')
+  files.value = []; index.value = 0; step.value = 0; preview.value = null
+  mapping.value = {}; rawHeaders.value = []; fileHash.value = ''; skipErrors.value = false
+  generated.value = false; autoCommit.value = false; message.value = ''; progress.value = ''; progressPercent.value = 0
 }
-onBeforeUnmount(stopWorker)
+onBeforeUnmount(() => { stopWorker(); settle('导入界面已关闭，请核对账本后重试') })
+watch(() => [store.mode, store.cloudUid], () => { if (!committing.value) resetWizard() })
 function startTimeout() {
   if (timer) clearTimeout(timer)
   const limit = generated.value ? 180000 : 30000
   timer = setTimeout(() => {
+    requestId++; preview.value = null; autoCommit.value = false
     stopWorker()
-    message.value = `解析超过 ${Math.round(limit / 1000)} 秒，已取消。请检查文件或分批导入。`
+    message.value = `连续 ${Math.round(limit / 1000)} 秒没有解析进度，已停止本地解析。请检查文件或分批导入。`
+    settle(message.value)
   }, limit)
 }
 function ensureWorker() {
@@ -109,6 +122,7 @@ function ensureWorker() {
   worker = new Worker(new URL('../workers/import.worker.ts', import.meta.url), { type: 'module' })
   worker.onmessage = (
     event: MessageEvent<{
+      requestId: number
       kind: string
       label?: string
       current?: number
@@ -119,6 +133,8 @@ function ensureWorker() {
     }>,
   ) => {
     const value = event.data
+    if (value.requestId !== requestId) return
+    startTimeout()
     if (value.kind === 'stage') {
       progress.value = value.label ?? '正在处理'
       progressPercent.value = 0
@@ -131,6 +147,7 @@ function ensureWorker() {
     }
     if (value.kind === 'error') {
       message.value = value.message ?? '解析失败'
+      settle(message.value)
       stopWorker()
       return
     }
@@ -151,21 +168,21 @@ function ensureWorker() {
         autoCommit.value = false
         if (
           !preview.value.headerWarnings.length &&
-          !preview.value.accounts.length &&
-          preview.value.rows.some((row) => row.status === 'new') &&
           preview.value.rows.every((row) => row.status === 'new' || row.status === 'duplicate')
         ) {
           step.value = 2
           void commit()
         } else {
-          message.value = '自动入库已暂停：请检查账户、表头或疑似记录，再手动确认入库。'
+          message.value = '自动入库需确认：存在表头异常、错误或疑似记录；请检查后继续。'
         }
       }
     }
   }
+  worker.onerror = worker.onmessageerror = () => { stopWorker(); preview.value = null; message.value = '读取线程异常，请重新预检'; settle(message.value) }
   return worker
 }
 function readCurrent() {
+  if (committing.value) return
   const file = files.value[index.value]
   if (!file) return
   stopWorker()
@@ -174,34 +191,30 @@ function readCurrent() {
   progress.value = '读取文件'
   progressPercent.value = 0
   mapping.value = {}
-  ensureWorker().postMessage({ kind: 'start', file, generated: generated.value, ledger: JSON.parse(JSON.stringify(store.ledger)) })
-  startTimeout()
-}
-function importGeneratedFile(file: File, automatic: boolean): boolean {
-  if (loading.value || (files.value.length > 0 && step.value === 0) || (preview.value && (step.value === 1 || step.value === 2))) return false
-  files.value = [file]
-  index.value = 0
-  step.value = 0
   preview.value = null
-  generated.value = true
-  autoCommit.value = automatic
-  skipErrors.value = false
-  readCurrent()
-  return true
+  requestId++
+  try {
+    ensureWorker().postMessage({ requestId, kind: 'start', file, generated: generated.value, ledger: JSON.parse(JSON.stringify(store.ledger)) })
+    startTimeout()
+  } catch (error) { stopWorker(); message.value = error instanceof Error ? error.message : '无法启动读取线程'; settle(message.value) }
+}
+async function importGeneratedFile(file: File, automatic: boolean): Promise<string> {
+  if (loading.value || committing.value || (files.value.length > 0 && step.value < 3)) return '已有待处理文件，请先完成或清空当前任务'
+  files.value = [file]; index.value = 0; step.value = 0; preview.value = null
+  generated.value = true; autoCommit.value = automatic; skipErrors.value = false
+  return new Promise(resolve => { settleGenerated = resolve; readCurrent() })
 }
 defineExpose({ importGeneratedFile })
 function refreshPreview() {
   if (!worker) return
   loading.value = true
-  progress.value = '重新解析映射'
-  progressPercent.value = 0
-  worker.postMessage({
-    kind: 'parse',
-    sheet: sheet.value,
-    mapping: mapping.value,
-    ledger: JSON.parse(JSON.stringify(store.ledger)),
-  })
-  startTimeout()
+  preview.value = null
+  progress.value = '重新解析映射'; progressPercent.value = 0; requestId++
+  try {
+    worker.postMessage({ requestId, kind: 'parse', sheet: sheet.value, mapping: { ...mapping.value }, ledger: JSON.parse(JSON.stringify(store.ledger)) })
+    startTimeout()
+  } catch (error) { stopWorker(); message.value = error instanceof Error ? error.message : '无法提交映射'; settle(message.value) }
+
 }
 function gotoNext() {
   stopWorker()
@@ -210,12 +223,13 @@ function gotoNext() {
     preview.value = null
     step.value = 0
     skipErrors.value = false
+    readCurrent()
   } else {
     step.value = 4
   }
 }
 async function commit() {
-  if (!preview.value) return
+  if (!preview.value || loading.value || committing.value) return
   if (unresolved.value) {
     message.value = '请先决定每条疑似记录：保留或跳过'
     return
@@ -225,18 +239,25 @@ async function commit() {
     return
   }
   loading.value = true
+  committing.value = true
   message.value = ''
   progress.value = store.mode === 'cloud' ? '正在准备云端导入…' : ''
   try {
-    const count = await store.commitImport(preview.value, (completed, total) => {
+    if (!preview.value.rows.some(row => row.tx) && counts.value.error) throw new Error('所有记录均无法解析，请修正文件或跳过当前文件')
+    const kept = preview.value.rows.some(row => row.tx && row.decision === 'keep')
+    const count = kept ? await store.commitImport(preview.value, (completed, total) => {
       progress.value = `云端入库 ${completed}/${total}`
-    })
+    }) : 0
     message.value = `成功导入 ${count} 笔；重复 ${counts.value.duplicate} 笔；疑似 ${counts.value.suspected} 笔。`
     step.value = 3
+    settle(message.value)
+    if (index.value + 1 < files.value.length) queueMicrotask(gotoNext)
   } catch (e) {
     message.value = e instanceof Error ? e.message : '导入失败'
+    settle('入库未完成：' + message.value)
   } finally {
     loading.value = false
+    committing.value = false
   }
 }
 </script>
@@ -279,6 +300,7 @@ async function commit() {
         </button>
       </div>
       <div v-if="step === 1 && preview">
+        <div v-for="account in preview.accounts" :key="account.accountId" class="setting-row"><span>新账户：{{ account.bankName }} · {{ account.displayName }}</span><select v-model="bindingTargets[account.accountId]"><option value="">保留为新账户</option><option v-for="existing in store.ledger.accounts.filter(a => a.bankName === account.bankName)" :key="existing.accountId" :value="existing.accountId">{{ existing.displayName }}</option></select><button type="button" :disabled="!bindingTargets[account.accountId]" @click="bindAccount(account.accountId)">确认绑定已有账户</button></div>
         <div class="import-file">
           {{ index + 1 }} / {{ files.length }} ·
           {{ store.ledger.settings.privacy ? '••••.xlsx' : preview.fileName }}
@@ -343,6 +365,7 @@ async function commit() {
         <p class="muted">
           疑似记录不会自动删除。逐条选择保留或跳过；同账户、币种、日期、金额之外的证据不足时必须人工判断。
         </p>
+        <div class="button-row"><select v-model="previewStatus"><option value="">全部记录</option><option value="suspected">疑似</option><option value="error">错误</option><option value="new">新增</option><option value="duplicate">重复</option></select><button type="button" @click="decideSuspected('keep')">全部疑似保留</button><button type="button" @click="decideSuspected('skip')">全部疑似跳过</button></div>
         <div class="preview-table">
           <table>
             <thead>
@@ -357,7 +380,7 @@ async function commit() {
               </tr>
             </thead>
             <tbody>
-              <tr v-for="row in preview.rows.slice(0, 500)" :key="row.sourceRow">
+              <tr v-for="row in visibleRows.slice((previewPage - 1) * 100, previewPage * 100)" :key="row.sourceRow">
                 <td>{{ row.sourceRow }}</td>
                 <td>
                   <span class="status" :class="row.status">{{
@@ -393,7 +416,7 @@ async function commit() {
               </tr>
             </tbody>
           </table>
-          <p v-if="preview.rows.length > 500" class="muted">预览仅显示前 500 行；统计覆盖全部行。</p>
+          <div class="pagination"><button type="button" :disabled="previewPage <= 1" @click="previewPage--">上一页</button><span>{{ previewPage }} / {{ previewPages }} 页 · {{ visibleRows.length }} 条</span><button type="button" :disabled="previewPage >= previewPages" @click="previewPage++">下一页</button></div>
         </div>
         <label v-if="counts.error" class="checkbox"
           ><input v-model="skipErrors" type="checkbox" />我已查看异常，明确跳过 {{ counts.error }} 行</label
@@ -403,7 +426,7 @@ async function commit() {
           ><button
             class="primary"
             type="button"
-            :disabled="loading || (!counts.new && !preview.rows.some((x) => x.decision === 'keep'))"
+            :disabled="loading || unresolved || (counts.error > 0 && !skipErrors)"
             @click="commit"
           >
             {{ loading ? '正在提交…' : '确认导入所选记录' }}
@@ -425,6 +448,7 @@ async function commit() {
         <p>交易总账和分析图表已根据新增数据更新。</p>
         <button class="ghost" type="button" @click="resetWizard">继续导入</button>
       </div>
+      <div v-if="!loading && files.length && step < 3" class="button-row"><button type="button" @click="gotoNext">跳过当前文件，继续</button><button type="button" @click="resetWizard">清空队列</button></div>
       <p v-if="message && step !== 3" class="notice warning" role="alert">{{ message }}</p>
     </div>
   </section>

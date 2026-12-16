@@ -104,6 +104,7 @@ export type Link = {
   previous?: { txId: string; nature: Nature; categoryId: string | null }[]
 }
 export type Batch = {
+  planHash?: string
   batchId: string
   fileHash: string
   status: 'complete' | 'partial' | 'failed'

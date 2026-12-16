@@ -31,6 +31,7 @@ export const useLedgerStore = defineStore('ledger', () => {
   let cloudStop: Unsubscribe | null = null
   const ledger = ref<Ledger>(import.meta.env.PROD ? emptyLedger() : demoLedger())
   const busy = ref(false)
+  const importing = ref(false)
   const error = ref('')
   const filter = ref<DateFilter>({
     from: '',
@@ -47,6 +48,7 @@ export const useLedgerStore = defineStore('ledger', () => {
   let deferredAnnotations: Annotation[] | null = null
   const analytics = computed(() => aggregate(ledger.value, filter.value))
   async function switchMode(next: 'guest' | 'demo' | 'local') {
+    if (importing.value) throw new Error('入库进行中，请等待完成后切换账本')
     session++
     deferredAnnotations = null
     busy.value = true
@@ -68,6 +70,7 @@ export const useLedgerStore = defineStore('ledger', () => {
     }
   }
   async function enterCloud(uid: string, next: Ledger) {
+    if (importing.value) throw new Error('入库进行中，请等待完成后切换账本')
     const { watchCloud } = await import('../repositories/cloud')
     session++
     deferredAnnotations = null
@@ -78,18 +81,25 @@ export const useLedgerStore = defineStore('ledger', () => {
     filter.value.accountIds = []
     filter.value.currency = next.settings.currency
     let allTransactions: Transaction[] = next.transactions,
-      allBatches: Batch[] = next.batches
+      allBatches: Batch[] = next.batches,
+      allAnnotations = next.annotations, allLinks = next.links
     cloudStatus.value = '正在连接'
     cloudStop = watchCloud(
       uid,
       (patch, status) => {
         if (mode.value !== 'cloud' || cloudUid.value !== uid) return
+        if (patch.annotations) allAnnotations = patch.annotations
+        if (patch.links) allLinks = patch.links
         if (patch.annotations && annotationTasks.size) { deferredAnnotations = patch.annotations; patch = { ...patch }; delete patch.annotations }
         if (patch.transactions) allTransactions = patch.transactions
         if (patch.batches) allBatches = patch.batches
         const complete = new Set(allBatches.filter((b) => b.status === 'complete').map((b) => b.batchId))
+        const visibleTransactions = allTransactions.filter(t => t.batchIds.some(id => complete.has(id)))
+        const visibleIds = new Set(visibleTransactions.map(tx => tx.txId))
         Object.assign(ledger.value, patch, {
-          transactions: allTransactions.filter((t) => t.batchIds.some((id) => complete.has(id))),
+          transactions: visibleTransactions,
+          ...(!annotationTasks.size ? { annotations: allAnnotations.filter(a => visibleIds.has(a.txId)) } : {}),
+          links: allLinks.filter(link => link.txIds.every(id => visibleIds.has(id))),
         })
         cloudStatus.value =
           status === 'synced' ? '已同步' : status === 'pending' ? '有待提交写入' : '离线缓存'
@@ -128,25 +138,35 @@ export const useLedgerStore = defineStore('ledger', () => {
       throw new Error('相同字节文件已经成功导入')
     if (mode.value === 'cloud') {
       if (!cloudUid.value) throw new Error('尚未登录云账本')
-      const { commitCloudImport } = await import('../repositories/cloud')
+      if (importing.value) throw new Error('已有入库任务正在执行')
+      const { commitCloudImport, loadCloud } = await import('../repositories/cloud')
+      if (importing.value || mode.value !== 'cloud') throw new Error('账本已切换或已有任务，请重试')
+      importing.value = true
       const uid = cloudUid.value
-      const previousFilter = { ...filter.value, accountIds: [...filter.value.accountIds] }
       cloudStop?.()
       cloudStop = null
       cloudStatus.value = '正在导入'
+      let count = 0, failure: unknown
       try {
-        const count = await commitCloudImport(uid, preview, ledger.value, (completed, total) => {
+        count = await commitCloudImport(uid, preview, ledger.value, (completed, total) => {
           cloudStatus.value = `正在导入 ${completed}/${total}`
           onProgress?.(completed, total)
         })
-        return count
-      } finally {
+      } catch (error) { failure = error }
+      try {
         if (mode.value === 'cloud' && cloudUid.value === uid) {
-          await enterCloud(uid, ledger.value)
-          filter.value = previousFilter
+          const refreshed = await loadCloud(uid)
+          importing.value = false
+          if (mode.value === 'cloud' && cloudUid.value === uid) await enterCloud(uid, refreshed)
         }
-      }
+      } catch (error) {
+        cloudStatus.value = '入库后刷新失败，请重连核对实际结果'
+        failure = new Error(`云端可能已写入，请重连核对后重试：${error instanceof Error ? error.message : '刷新失败'}${failure instanceof Error ? '；' + failure.message : ''}`)
+      } finally { importing.value = false }
+      if (failure) throw failure
+      return count
     }
+
     const selected = preview.rows.filter((r) => r.tx && r.decision === 'keep')
     if (!selected.length) throw new Error('没有可导入的交易')
     const batchId = crypto.randomUUID()
@@ -175,7 +195,8 @@ export const useLedgerStore = defineStore('ledger', () => {
       createdAt: new Date().toISOString(),
       schemaVersion: SCHEMA_VERSION,
     })
-    await setLedger(next)
+    importing.value = true
+    try { await setLedger(next) } finally { importing.value = false }
     return selected.length
   }
   async function updateAnnotation(
@@ -420,13 +441,54 @@ export const useLedgerStore = defineStore('ledger', () => {
     category.archived = archived
     try { await persist() } catch (error) { category.archived = before; throw error }
   }
+  async function updateAccount(id: string, patch: { displayName?: string; ownerType?: 'self' | 'other'; active?: boolean }) {
+    const account = ledger.value.accounts.find(a => a.accountId === id)
+    if (!account) throw new Error('账户不存在')
+    if (patch.displayName !== undefined) {
+      patch.displayName = patch.displayName.trim()
+      if (!patch.displayName || patch.displayName.length > 100) throw new Error('账户名称需要1至100字')
+    }
+    const before = { ...account }; Object.assign(account, patch)
+    try { await persist() } catch (error) { Object.assign(account, before); throw error }
+  }
+  async function updateRule(id: string, patch: Partial<Pick<Rule, 'enabled' | 'categoryId' | 'priority'>>) {
+    const rule = ledger.value.rules.find(rule => rule.ruleId === id)
+    if (!rule) throw new Error('规则不存在')
+    if (patch.categoryId) validateExpenseCategory(patch.categoryId)
+    if (patch.priority !== undefined && (!Number.isInteger(patch.priority) || patch.priority < 0 || patch.priority > 100)) throw new Error('优先级需要0至100的整数')
+    const before = { ...rule }; Object.assign(rule, patch, { version: rule.version + 1, updatedAt: new Date().toISOString() })
+    try { await persist() } catch (error) { Object.assign(rule, before); throw error }
+  }
+  async function disableCoverage(id: string) {
+    const coverage = ledger.value.coverage.find(c => c.coverageId === id)
+    if (!coverage) throw new Error('覆盖区间不存在')
+    const before = coverage.confirmed; coverage.confirmed = false
+    try { await persist() } catch (error) { coverage.confirmed = before; throw error }
+  }
+  async function updateCategoryStyle(id: string, patch: { color?: string; order?: number }) {
+    const category = ledger.value.categories.find(c => c.categoryId === id)
+    if (!category) throw new Error('类别不存在')
+    if (patch.color && !/^#[0-9a-f]{6}$/i.test(patch.color)) throw new Error('颜色格式不正确')
+    if (patch.order !== undefined && (!Number.isInteger(patch.order) || patch.order < 0)) throw new Error('排序需要非负整数')
+    const before = { ...category }; Object.assign(category, patch)
+    try { await persist() } catch (error) { Object.assign(category, before); throw error }
+  }
   async function mergeCategory(sourceId: string, targetId: string) {
     if (sourceId === targetId) throw new Error('不能合并到自身')
-    const target = ledger.value.categories.find((c) => c.categoryId === targetId)
-    if (!target) throw new Error('目标类别不存在')
-    for (const a of ledger.value.annotations.filter((a) => a.categoryId === sourceId))
-      await updateAnnotation(a.txId, { categoryId: targetId })
-    await archiveCategory(sourceId)
+    const source = ledger.value.categories.find(c => c.categoryId === sourceId)
+    const target = ledger.value.categories.find(c => c.categoryId === targetId)
+    if (!source || !target || target.archived || source.kind !== target.kind || source.parentId !== target.parentId) throw new Error('请选择同级同类且未归档的目标类别')
+    if (ledger.value.categories.some(c => c.parentId === sourceId)) throw new Error('请先处理该类别的子类别，再合并，避免层级引用冲突')
+    const changes = ledger.value.annotations.filter(a => a.categoryId === sourceId || a.suggestedCategoryId === sourceId).map(a => ({
+      expectedRevision: a.revision,
+      next: { ...a, categoryId: a.categoryId === sourceId ? targetId : a.categoryId, suggestedCategoryId: a.suggestedCategoryId === sourceId ? targetId : a.suggestedCategoryId, revision: a.revision + 1, updatedAt: new Date().toISOString() },
+    }))
+    const result = await saveAnnotationChanges(changes)
+    if (result.failed.length || result.conflicts.length) throw new Error(`合并部分完成：成功${result.succeeded.length}，冲突${result.conflicts.length}，失败${result.failed.length}；原类别未归档，可核对后重试`)
+    const before = ledger.value.rules, archived = source.archived
+    ledger.value.rules = before.map(rule => rule.categoryId === sourceId ? { ...rule, categoryId: targetId, version: rule.version + 1, updatedAt: new Date().toISOString() } : rule)
+    source.archived = true
+    try { await persist() } catch (error) { ledger.value.rules = before; source.archived = archived; throw new Error(`交易已迁移，规则/归档保存失败，请重试：${error instanceof Error ? error.message : '保存失败'}`) }
   }
   async function setLedger(next: Ledger) {
     if (mode.value !== 'local') throw new Error('恢复账本只支持本地模式')
@@ -472,6 +534,7 @@ export const useLedgerStore = defineStore('ledger', () => {
     cloudLastSync,
     ledger,
     busy,
+    importing,
     error,
     filter,
     analytics,
@@ -493,6 +556,10 @@ export const useLedgerStore = defineStore('ledger', () => {
     addCategory,
     archiveCategory,
     mergeCategory,
+    updateCategoryStyle,
+    updateAccount,
+    updateRule,
+    disableCoverage,
     setLedger,
     removeBatch,
     transactionById,

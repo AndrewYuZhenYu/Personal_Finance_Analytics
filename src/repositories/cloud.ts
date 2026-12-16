@@ -133,7 +133,7 @@ function cleanTx(tx: Transaction): Transaction {
     provenance: '',
     sourceDateTimeText: '',
     sourceReviewNote: '',
-    sourceRemark: '',
+    sourceRemark: (tx.sourceRemark ?? '').replace(/\d{8,}/g, '[已脱敏]').slice(0, 300),
     batchIds: [...tx.batchIds],
   }
 }
@@ -158,7 +158,7 @@ export async function loadCloud(uid: string, trusted = cloudCacheTrusted()): Pro
     extraFields: '',
     rawColumns: '',
     provenance: '',
-    sourceRemark: '',
+    sourceRemark: tx.sourceRemark ?? '',
     sourceDateTimeText: '',
     sourceReviewNote: '',
   }))
@@ -171,6 +171,9 @@ export async function loadCloud(uid: string, trusted = cloudCacheTrusted()): Pro
   result.settings = (values[8][0] as Ledger['settings']) ?? result.settings
   const completed = new Set(result.batches.filter((b) => b.status === 'complete').map((b) => b.batchId))
   result.transactions = result.transactions.filter((t) => t.batchIds.some((id) => completed.has(id)))
+  const visibleIds = new Set(result.transactions.map(tx => tx.txId))
+  result.annotations = result.annotations.filter(a => visibleIds.has(a.txId))
+  result.links = result.links.filter(link => link.txIds.every(id => visibleIds.has(id)))
   result.schemaVersion = SCHEMA_VERSION
   return result
 }
@@ -199,7 +202,7 @@ export function watchCloud(
                   extraFields: '',
                   rawColumns: '',
                   provenance: '',
-                  sourceRemark: '',
+                  sourceRemark: x.sourceRemark ?? '',
                   sourceDateTimeText: '',
                   sourceReviewNote: '',
                 }))
@@ -233,15 +236,18 @@ export async function commitCloudImport(
   const { db } = initFirebase()
   const rows = preview.rows.filter((r) => r.tx && r.decision === 'keep')
   if (!rows.length) throw new Error('没有可导入的交易')
+  const planHash = await sha256(new TextEncoder().encode(stable({ sheet: preview.selectedSheet, rows: preview.rows.map(row => ({ sourceRow: row.sourceRow, decision: row.decision, original: row.original, parsed: row.tx ? { date: row.tx.bookingDate, time: row.tx.transactionTime, currency: row.tx.currency, amount: row.tx.amount, balance: row.tx.balance, summary: row.tx.summary, counterparty: row.tx.counterpartyName, reference: row.tx.reference } : null })) })).buffer)
   const batchId = `file-${preview.fileHash}`,
     batchRef = doc(db, 'users', uid, 'importBatches', batchId)
   const resumed = await runTransaction(db, async (transaction) => {
     const prior = await transaction.get(batchRef)
+    if (prior.data()?.planHash && prior.data()?.planHash !== planHash) throw new Error('此中断批次的工作表、映射或选择已改变，请恢复原处理计划后重试')
     if (prior.data()?.status === 'complete') throw new Error('此文件已完成云端导入')
     if (!prior.exists())
       transaction.set(batchRef, {
         batchId,
         fileHash: preview.fileHash,
+        planHash,
         status: 'partial',
         count: 0,
         duplicateCount: preview.rows.filter((r) => r.status === 'duplicate').length,
@@ -262,6 +268,7 @@ export async function commitCloudImport(
       const previous = snapshot.data() as Transaction
       const current = rowsBySource.get(previous.sourceRow)
       if (!current?.tx) continue
+      if (context.accounts.some(a => a.accountId === current.tx!.accountId) && current.tx.accountId !== previous.accountId) throw new Error('重试账户映射与已提交记录不同，请恢复原映射')
       const oldId = accountIds.get(current.tx.accountId)
       if (oldId && oldId !== previous.accountId)
         throw new Error('中断批次的账户映射存在冲突，请先检查云端数据')
@@ -297,7 +304,7 @@ export async function commitCloudImport(
     appearances.set(fingerprint, occurrence)
     return occurrence
   })
-  let added = 0,
+  let added = 0, duplicates = 0,
     total = 0,
     lastCheckpoint = 0
   async function commitRow(rowIndex: number): Promise<'created' | 'existing' | 'duplicate'> {
@@ -362,6 +369,7 @@ export async function commitCloudImport(
     if (failed) throw failed.reason
     for (const result of results) {
       if (result.status !== 'fulfilled') continue
+      if (result.value === 'duplicate') duplicates++
       if (result.value === 'created') added++
       if (result.value !== 'duplicate') total++
     }
@@ -371,7 +379,7 @@ export async function commitCloudImport(
       lastCheckpoint = total
     }
   }
-  await setDoc(batchRef, { status: 'complete', count: total }, { merge: true })
+  await setDoc(batchRef, { status: 'complete', count: total, duplicateCount: preview.rows.filter(row => row.status === 'duplicate').length + duplicates, skippedCount: preview.rows.filter(row => row.decision === 'skip' && row.status !== 'duplicate').length }, { merge: true })
   return added
 }
 export async function updateCloudAnnotation(uid: string, next: Annotation, expectedRevision: number) {

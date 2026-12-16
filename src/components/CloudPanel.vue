@@ -53,6 +53,7 @@ async function connect() {
     error.value = describeError(e)
     status.value = '连接失败'
   } finally {
+    password.value = ''
     busy.value = false
   }
 }
@@ -66,6 +67,7 @@ async function resetPassword() {
   }
 }
 async function disconnect() {
+  if (store.importing) { error.value = '入库进行中，请完成后退出'; return }
   await logoutCloud()
   uid.value = ''
   status.value = '未登录'
@@ -86,7 +88,7 @@ async function disconnect() {
       尚未配置 Firebase。复制 .env.example 为
       .env.local，填写项目配置后重启开发服务器。本地与演示模式仍可使用。
     </div>
-    <template v-else
+    <template v-else-if="store.mode !== 'cloud'"
       ><div class="scope-box">
         <strong>首次同步范围</strong>
         <p>
@@ -126,5 +128,6 @@ async function disconnect() {
         {{ error || store.error }}
       </p></template
     >
+    <div v-if="firebaseConfigured && store.mode === 'cloud'" class="cloud-details"><p>已连接云账本 · {{ store.cloudStatus }}</p><p>上次确认同步：{{ store.cloudLastSync || '尚无' }}</p><button type="button" :disabled="store.importing" @click="disconnect">退出登录</button></div>
   </section>
 </template>

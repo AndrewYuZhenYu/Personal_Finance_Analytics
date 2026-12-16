@@ -148,7 +148,6 @@ function rank(rows: ChartRow[], label = '金额'): EChartsOption {
   const sorted = [...rows]
     .sort((a, b) => b.value - a.value)
     .slice(0, 12)
-    .reverse()
   const option = axis(
     sorted.map((x) => x.label),
     [{ name: label, data: sorted.map((x) => x.value) }],
@@ -471,6 +470,7 @@ export function chartDataset(
     }
     case 'C11': {
       const months = m.slice(-2).map((x) => x.key)
+      if (months.length < 2 || new Date(`${months[1]}-01T00:00:00Z`).getUTCFullYear() * 12 + new Date(`${months[1]}-01T00:00:00Z`).getUTCMonth() - (new Date(`${months[0]}-01T00:00:00Z`).getUTCFullYear() * 12 + new Date(`${months[0]}-01T00:00:00Z`).getUTCMonth()) !== 1) return { option: null, rows: [], reason: '需要两个相邻的可比较自然月' }
       const days = Array.from({ length: 31 }, (_, i) => String(i + 1).padStart(2, '0'))
       const series = months.map((month) => {
         let total = new Decimal(0)
@@ -499,7 +499,7 @@ export function chartDataset(
       return view(
         axis(
           rows.map((x) => x.label),
-          [{ name: '年度累计支出', type: 'line', area: true, data: rows.map((x) => x.value) }],
+          [{ name: '选中范围累计支出', type: 'line', area: true, data: rows.map((x) => x.value) }],
         ),
         rows,
       )
@@ -536,18 +536,12 @@ export function chartDataset(
         (k) => categoryLabel(k, ledger.categories),
         (k) => categoryColor(k, ledger),
       )
-      const children = rows.map((r) => {
-        const cat = ledger.categories.find((c) => c.name === r.label)
-        return {
-          name: r.label,
-          value: r.value,
-          itemStyle: { color: r.color },
-          children: [...analytics.subcategories]
-            .filter(
-              ([id]) => ledger.categories.find((c) => c.categoryId === id)?.parentId === cat?.categoryId,
-            )
-            .map(([id, v]) => ({ name: categoryLabel(id, ledger.categories), value: n(v.amount) })),
-        }
+      const children = [...analytics.categories].map(([categoryId, total]) => {
+        const descendants = [...analytics.subcategories].filter(([id]) => ledger.categories.find(c => c.categoryId === id)?.parentId === categoryId)
+          .map(([id, v]) => ({ id, name: categoryLabel(id, ledger.categories), value: n(v.amount) }))
+        const direct = analytics.subcategories.get(categoryId)?.amount
+        if (direct?.gt(0) && descendants.length) descendants.push({ id: `${categoryId}:direct`, name: '本级直接支出', value: n(direct) })
+        return { id: categoryId, name: categoryLabel(categoryId, ledger.categories), value: n(total.amount), itemStyle: { color: categoryColor(categoryId, ledger) }, ...(descendants.length ? { children: descendants } : {}) }
       })
       return view(
         {
@@ -899,13 +893,17 @@ export function chartDataset(
       return view(pie(rows, '笔数'), rows)
     }
     case 'C49': {
-      const rows = ledger.coverage
-        .filter((c) => c.currency === filter.currency && c.confirmed)
-        .map((c) => ({
-          label: ledger.accounts.find((a) => a.accountId === c.accountId)?.displayName ?? c.accountId,
-          value: datesBetween(c.startDate, c.endDate).length,
-          extra: `${c.startDate} 至 ${c.endDate}`,
-        }))
+      const covered = new Map<string, Set<string>>()
+      for (const c of ledger.coverage) {
+        if (!c.confirmed || c.currency !== filter.currency || (filter.accountIds.length && !filter.accountIds.includes(c.accountId))) continue
+        const from = filter.from && filter.from > c.startDate ? filter.from : c.startDate
+        const to = filter.to && filter.to < c.endDate ? filter.to : c.endDate
+        if (from > to) continue
+        const days = covered.get(c.accountId) ?? new Set<string>()
+        for (const date of datesBetween(from, to)) days.add(date)
+        covered.set(c.accountId, days)
+      }
+      const rows = [...covered].map(([id, days]) => ({ label: ledger.accounts.find(a => a.accountId === id)?.displayName ?? id, value: days.size, extra: '所选范围内覆盖区间并集，重叠日期仅计一次' }))
       return view(rank(rows, '确认覆盖天数'), rows, '尚未登记确认的账单覆盖区间')
     }
     case 'C50':
