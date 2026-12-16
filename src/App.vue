@@ -695,23 +695,23 @@ function openDrillTransaction(tx: Transaction) {
         <template v-if="page === 'overview'"
           ><div class="kpi-grid">
             <div class="kpi-card featured">
-              <span>真实收入</span><strong>{{ amount(store.analytics.income) }}</strong
-              ><small>不含借款、互转与资产本金</small>
+              <span>收入（正数）</span><strong>{{ amount(store.analytics.inflow) }}</strong
+              ><small>所有正数交易金额相加</small>
             </div>
             <div class="kpi-card">
-              <span>消费总额</span><strong>{{ amount(store.analytics.gross) }}</strong
-              ><small>{{ store.analytics.expenseCount }} 笔确认消费</small>
+              <span>支出（负数）</span><strong>{{ amount(store.analytics.outflow) }}</strong
+              ><small>{{ store.analytics.expenseCount }} 笔负数交易</small>
             </div>
             <div class="kpi-card">
-              <span>净消费</span><strong>{{ amount(store.analytics.netExpense) }}</strong
-              ><small>已减退款 {{ amount(store.analytics.refund) }}</small>
+              <span>交易笔数</span><strong>{{ store.analytics.rows.length }} 笔</strong
+              ><small>当前筛选范围</small>
             </div>
             <div class="kpi-card">
-              <span>真实结余</span><strong>{{ amount(store.analytics.surplus) }}</strong
-              ><small>收入 − 净消费</small>
+              <span>结余</span><strong>{{ amount(store.analytics.surplus) }}</strong
+              ><small>正数与负数交易金额相加</small>
             </div>
             <div class="kpi-card">
-              <span>净日均消费</span
+              <span>日均支出</span
               ><strong>{{
                 store.analytics.dailyAverage ? amount(store.analytics.dailyAverage) : 'N/A'
               }}</strong
@@ -822,9 +822,9 @@ function openDrillTransaction(tx: Transaction) {
             ><span
               >资金流出 <b>{{ amount(store.analytics.outflow) }}</b></span
             ><span
-              >净资金流 <b>{{ amount(store.analytics.netFlow) }}</b></span
+              >交易笔数 <b>{{ store.analytics.rows.length }} 笔</b></span
             ><span
-              >真实结余 <b>{{ amount(store.analytics.surplus) }}</b></span
+              >结余 <b>{{ amount(store.analytics.surplus) }}</b></span
             >
           </div>
           <div class="charts-grid">
@@ -843,9 +843,9 @@ function openDrillTransaction(tx: Transaction) {
           ><div class="metric-ribbon">
             <span>待分类 <b>{{ amount(store.analytics.unknownOutflow) }} · {{ store.analytics.pendingCount }} 笔</b></span>
             <span
-              >消费总额 <b>{{ amount(store.analytics.gross) }}</b></span
+              >支出总额 <b>{{ amount(store.analytics.gross) }}</b></span
             ><span
-              >退款 <b>{{ amount(store.analytics.refund) }}</b></span
+              >已标记退款流入 <b>{{ amount(store.analytics.refund) }}</b></span
             ><span
               >中位单笔 <b>{{ store.analytics.median ? amount(store.analytics.median) : 'N/A' }}</b></span
             ><span
@@ -884,7 +884,7 @@ function openDrillTransaction(tx: Transaction) {
             <span
               >已识别商户 <b>{{ store.analytics.merchants.size }}</b></span
             ><span
-              >消费笔数 <b>{{ store.analytics.expenseCount }}</b></span
+              >负数交易笔数 <b>{{ store.analytics.expenseCount }}</b></span
             ><span
               >平均客单
               <b>{{ store.analytics.averageTicket ? amount(store.analytics.averageTicket) : 'N/A' }}</b></span

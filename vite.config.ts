@@ -3,8 +3,10 @@ import vue from '@vitejs/plugin-vue'
 export default defineConfig({
   base: process.env.VITE_BASE_PATH || '/',
   plugins: [vue()],
+  optimizeDeps: { exclude: ['mupdf'] },
   worker: { format: 'es' },
   build: {
+    target: 'esnext',
     rollupOptions: {
       output: {
         manualChunks(id) {

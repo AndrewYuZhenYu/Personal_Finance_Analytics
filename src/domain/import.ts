@@ -93,13 +93,23 @@ export async function readWorkbook(file: File, maxBytes = 15 * 1024 * 1024): Pro
   return { workbook, fileHash }
 }
 export function accountIdFor(bank: string, key: string, accounts: Account[]): string | null {
-  return (
-    accounts.find(
-      (account) =>
-        normalizeText(account.bankName) === normalizeText(bank) &&
-        account.sourceAccountKeys.some((sourceKey) => normalizeText(sourceKey) === normalizeText(key)),
-    )?.accountId ?? null
+  const bankName = normalizeText(bank).replace(/\s+/g, '').replace(/(?:股份)?有限公司$/, '')
+  const source = normalizeText(key).replace(/[\s*＊·-]/g, '').toUpperCase()
+  const sameBank = accounts.filter((account) =>
+    normalizeText(account.bankName).replace(/\s+/g, '').replace(/(?:股份)?有限公司$/, '') === bankName,
   )
+  const exact = sameBank.filter((account) =>
+    account.sourceAccountKeys.some((value) => normalizeText(value).replace(/[\s*＊·-]/g, '').toUpperCase() === source),
+  )
+  if (exact.length === 1) return exact[0].accountId
+  if (exact.length > 1 || source.length < 4) return null
+  const suffix = source.slice(-4)
+  const bySuffix = sameBank.filter((account) =>
+    account.sourceAccountKeys.some((value) =>
+      normalizeText(value).replace(/[\s*＊·-]/g, '').toUpperCase().endsWith(suffix),
+    ),
+  )
+  return bySuffix.length === 1 ? bySuffix[0].accountId : null
 }
 export function transactionFingerprint(tx: Transaction): string {
   const norm = (s: string) => s.normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase()
@@ -118,23 +128,8 @@ export function transactionFingerprint(tx: Transaction): string {
 }
 export function matchImportRows(rows: PreviewRow[], ledger: Ledger): PreviewRow[] {
   const existing = new Map<string, number>()
-  const weakIndex = new Map<string, { refs: Set<string>; missingRef: boolean }>()
-  const weakKey = (tx: Transaction) =>
-    JSON.stringify([
-      tx.accountId,
-      tx.currency,
-      tx.bookingDate,
-      tx.amount.minor,
-      tx.summary.normalize('NFKC').trim(),
-      tx.counterpartyName.normalize('NFKC').trim(),
-    ])
   for (const tx of ledger.transactions) {
     existing.set(tx.fingerprint, (existing.get(tx.fingerprint) ?? 0) + 1)
-    const key = weakKey(tx)
-    const item = weakIndex.get(key) ?? { refs: new Set<string>(), missingRef: false }
-    if (tx.reference) item.refs.add(tx.reference)
-    else item.missingRef = true
-    weakIndex.set(key, item)
   }
   const seen = new Map<string, number>()
   for (const row of rows) {
@@ -142,14 +137,12 @@ export function matchImportRows(rows: PreviewRow[], ledger: Ledger): PreviewRow[
     if (!tx || row.status === 'error') continue
     const count = (seen.get(tx.fingerprint) ?? 0) + 1
     seen.set(tx.fingerprint, count)
-    const matched = count <= (existing.get(tx.fingerprint) ?? 0)
     const strong = Boolean(tx.reference || (tx.transactionTime && tx.balance))
-    const candidate = weakIndex.get(weakKey(tx))
-    const weak = Boolean(
-      candidate && (!tx.reference || candidate.missingRef || candidate.refs.has(tx.reference)),
-    )
-    row.status = matched ? (strong ? 'duplicate' : 'suspected') : weak ? 'suspected' : 'new'
-    row.decision = row.status === 'duplicate' ? 'skip' : row.status === 'new' ? 'keep' : 'pending'
+    const matched = strong
+      ? (existing.get(tx.fingerprint) ?? 0) > 0 || count > 1
+      : count <= (existing.get(tx.fingerprint) ?? 0)
+    row.status = matched ? 'duplicate' : 'new'
+    row.decision = matched ? 'skip' : 'keep'
   }
   return rows
 }
@@ -197,6 +190,7 @@ export function parseWorkbook(
   if (sheet.rowCount > 50001) throw new Error('工作表超过 50,000 行限制')
   const accounts = [...ledger.accounts]
   const rows: PreviewRow[] = []
+  const bindings: ImportPreview['bindings'] = []
   const date1904 = Boolean((workbook.properties as { date1904?: boolean }).date1904)
   for (let n = 2; n <= sheet.rowCount; n++) {
     if (n % 500 === 0) onProgress?.(n - 1, sheet.rowCount - 1)
@@ -246,6 +240,10 @@ export function parseWorkbook(
           active: true,
           createdAt: new Date().toISOString(),
         })
+      } else {
+        const known = accounts.find((account) => account.accountId === accountId)!
+        if (!known.sourceAccountKeys.includes(key) && !bindings.some((item) => item.sourceBank === bank && item.sourceKey === key))
+          bindings.push({ sourceBank: bank, sourceKey: key, accountId })
       }
       const text = (field: Field) => String(get(field) ?? '')
       const tx: Transaction = {
@@ -307,7 +305,7 @@ export function parseWorkbook(
     selectedSheet: sheetName,
     rows: matchImportRows(rows, ledger),
     accounts: accounts.filter((a) => !ledger.accounts.some((old) => old.accountId === a.accountId)),
-    bindings: [],
+    bindings,
     headerWarnings: warnings,
     fileName: '',
   }

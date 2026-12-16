@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from 'vue'
 import Decimal from 'decimal.js'
-import { bindPreviewAccount, STANDARD_HEADERS, type ImportPreview } from '../domain/import'
+import { STANDARD_HEADERS, type ImportPreview } from '../domain/import'
 import { moneyDecimal, formatAmount } from '../domain/money'
 import { useLedgerStore } from '../stores/ledger'
 
@@ -203,14 +203,6 @@ function refreshPreview() {
   })
   startTimeout()
 }
-function bindAccount(newId: string, existingId: string) {
-  if (!preview.value || !existingId) return
-  try {
-    bindPreviewAccount(preview.value, newId, existingId, store.ledger)
-  } catch (e) {
-    message.value = e instanceof Error ? e.message : '账户绑定失败'
-  }
-}
 function gotoNext() {
   stopWorker()
   if (index.value + 1 < files.value.length) {
@@ -314,26 +306,6 @@ async function commit() {
               >
             </div>
           </details>
-        </div>
-        <div v-if="preview.accounts.length && store.ledger.accounts.length" class="binding-panel">
-          <strong>新账户来源标识</strong>
-          <p>如该来源属于已存在的账户，请明确绑定；不会仅凭银行名或尾号自动合并。</p>
-          <label v-for="newAccount in preview.accounts" :key="newAccount.accountId"
-            >{{ newAccount.displayName
-            }}<select
-              :aria-label="`绑定 ${newAccount.displayName}`"
-              @change="bindAccount(newAccount.accountId, ($event.target as HTMLSelectElement).value)"
-            >
-              <option value="">作为新账户</option>
-              <option
-                v-for="existing in store.ledger.accounts"
-                :key="existing.accountId"
-                :value="existing.accountId"
-              >
-                绑定至 {{ existing.displayName }}
-              </option>
-            </select></label
-          >
         </div>
         <div class="account-summary">
           <div v-for="item in summary" :key="item.key" class="summary-item">

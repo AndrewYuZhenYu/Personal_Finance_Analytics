@@ -2,6 +2,7 @@ import Decimal from 'decimal.js'
 import { datesBetween, monthKey, weekKey, yearKey } from './dates'
 import { moneyDecimal } from './money'
 import { parentCategory } from './categories'
+import { latestBalanceTransaction } from './balances'
 import type { Annotation, Category, Coverage, DateFilter, Ledger, Transaction } from './types'
 
 export type Joined = { tx: Transaction; annotation: Annotation | undefined }
@@ -136,8 +137,7 @@ export function aggregate(ledger: Ledger, filter: DateFilter) {
       item.count++
       if (amount.gte(0)) item.inflow = item.inflow.plus(amount)
       else item.outflow = item.outflow.plus(abs)
-      if ((nature === 'expense' || nature === 'fee_or_interest_expense') && annotation?.categoryId && amount.lt(0))
-        item.expense = item.expense.plus(abs)
+      if (amount.lt(0)) item.expense = item.expense.plus(abs)
     }
     if (amount.gte(0)) {
       inflow = inflow.plus(amount)
@@ -147,13 +147,13 @@ export function aggregate(ledger: Ledger, filter: DateFilter) {
       for (const b of buckets) b.outflow = b.outflow.plus(abs)
     }
     for (const b of buckets) b.count++
-    if (nature === 'income' || nature === 'investment_gain') {
+    if (amount.gt(0)) {
       income = income.plus(amount)
       for (const b of buckets) b.income = b.income.plus(amount)
-      const cat = annotation?.categoryId ?? '未分类收入'
+      const cat = annotation?.categoryId ?? '未分类流入'
       revenueSources.set(cat, (revenueSources.get(cat) ?? zero()).plus(amount))
     }
-    if ((nature === 'expense' || nature === 'fee_or_interest_expense') && annotation?.categoryId && amount.lt(0)) {
+    if (amount.lt(0)) {
       gross = gross.plus(abs)
       expenseCount++
       expenseAmounts.push(abs)
@@ -215,7 +215,7 @@ export function aggregate(ledger: Ledger, filter: DateFilter) {
     }
   const orderedDaily = [...daily.values()].sort((a, b) => a.key.localeCompare(b.key))
   for (const b of [...orderedDaily, ...weekly.values(), ...monthly.values(), ...yearly.values()])
-    b.net = b.gross.minus(b.refund)
+    b.net = b.gross
   const confirmedDays = orderedDaily.filter((b) => b.covered).length
   const sortedAmounts = expenseAmounts.sort((a, b) => a.comparedTo(b))
   const median = sortedAmounts.length
@@ -239,19 +239,13 @@ export function aggregate(ledger: Ledger, filter: DateFilter) {
             y.bookingDate.localeCompare(x.bookingDate) ||
             (y.transactionTime ?? '').localeCompare(x.transactionTime ?? ''),
         )
-      const last = candidates[0]
-      const ambiguous = Boolean(
-        last &&
-        candidates[1] &&
-        last.bookingDate === candidates[1].bookingDate &&
-        (!last.transactionTime ||
-          !candidates[1].transactionTime ||
-          last.transactionTime === candidates[1].transactionTime),
-      )
+      const latestDate = candidates[0]?.bookingDate
+      const last = latestBalanceTransaction(candidates.filter((t) => t.bookingDate === latestDate))
+      const ambiguous = Boolean(latestDate && !last)
       return {
         account: a,
-        value: ambiguous ? null : (last?.balance ?? null),
-        date: last?.bookingDate ?? null,
+        value: last?.balance ?? null,
+        date: latestDate ?? null,
         ambiguous,
       }
     })
@@ -263,9 +257,9 @@ export function aggregate(ledger: Ledger, filter: DateFilter) {
     income,
     gross,
     refund,
-    netExpense: gross.minus(refund),
-    surplus: income.minus(gross).plus(refund),
-    savingsRate: income.gt(0) ? income.minus(gross).plus(refund).div(income) : null,
+    netExpense: gross,
+    surplus: inflow.minus(outflow),
+    savingsRate: inflow.gt(0) ? inflow.minus(outflow).div(inflow) : null,
     unknownOutflow,
     pendingCount,
     unknownCount,
@@ -273,7 +267,7 @@ export function aggregate(ledger: Ledger, filter: DateFilter) {
     refundCount,
     averageTicket: expenseCount ? gross.div(expenseCount) : null,
     median,
-    dailyAverage: confirmedDays ? gross.minus(refund).div(confirmedDays) : null,
+    dailyAverage: confirmedDays ? gross.div(confirmedDays) : null,
     confirmedDays,
     daily: orderedDaily,
     weekly: [...weekly.values()].sort((a, b) => a.key.localeCompare(b.key)),
@@ -290,5 +284,7 @@ export function aggregate(ledger: Ledger, filter: DateFilter) {
 }
 export type Analytics = ReturnType<typeof aggregate>
 export function categoryLabel(id: string, categories: Category[]): string {
+  if (id === 'uncategorized') return '待分类'
+  if (id === '未分类流入') return '未分类流入'
   return categories.find((c) => c.categoryId === id)?.name ?? id
 }

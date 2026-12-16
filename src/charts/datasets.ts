@@ -4,6 +4,7 @@ import type { Analytics, Bucket } from '../domain/analytics'
 import { categoryLabel } from '../domain/analytics'
 import { datesBetween, monthKey } from '../domain/dates'
 import { moneyDecimal } from '../domain/money'
+import { latestBalanceTransaction } from '../domain/balances'
 import type { DateFilter, Ledger, Transaction } from '../domain/types'
 
 export type ChartRow = { label: string; value: number; extra?: string; color?: string }
@@ -199,14 +200,8 @@ function knownBalances(rows: Analytics['rows']): Map<string, Map<string, Decimal
   for (const [accountId, byDate] of grouped) {
     const values = new Map<string, Decimal | null>()
     for (const [date, hits] of byDate) {
-      if (hits.length === 1) values.set(date, moneyDecimal(hits[0].balance))
-      else if (hits.every((tx) => Boolean(tx.transactionTime))) {
-        const sorted = [...hits].sort((a, b) => b.transactionTime!.localeCompare(a.transactionTime!))
-        values.set(
-          date,
-          sorted[0].transactionTime === sorted[1].transactionTime ? null : moneyDecimal(sorted[0].balance),
-        )
-      } else values.set(date, null)
+      const last = latestBalanceTransaction(hits)
+      values.set(date, last ? moneyDecimal(last.balance) : null)
     }
     result.set(accountId, values)
   }
@@ -227,12 +222,9 @@ function monthlyCategory(analytics: Analytics, ledger: Ledger, percent: boolean,
   const months = analytics.monthly.map((x) => x.key)
   const byCategory = new Map<string, Map<string, Decimal>>()
   for (const { tx, annotation } of analytics.rows)
-    if (
-      (annotation?.nature === 'expense' || annotation?.nature === 'fee_or_interest_expense') &&
-      moneyDecimal(tx.amount).lt(0)
-    ) {
+    if (moneyDecimal(tx.amount).lt(0)) {
       const parent =
-        ledger.categories.find((c) => c.categoryId === annotation.categoryId)?.parentId ??
+        ledger.categories.find((c) => c.categoryId === annotation?.categoryId)?.parentId ??
         annotation?.categoryId ??
         'uncategorized'
       const month = monthKey(tx.bookingDate)
@@ -282,7 +274,7 @@ function calendar(analytics: Analytics, month = false): ChartView {
     {
       tooltip: {
         formatter: (p: { data?: [string, number] }) =>
-          `${p.data?.[0] ?? ''}<br/>消费总额：${p.data?.[1] ?? 0}`,
+          `${p.data?.[0] ?? ''}<br/>支出总额：${p.data?.[1] ?? 0}`,
       },
       visualMap: {
         min: 0,
@@ -328,11 +320,11 @@ export function chartDataset(
     case 'C01': {
       const rows = d
         .filter((b) => b.count || b.covered)
-        .map((b) => ({ label: b.key, value: n(b.gross.minus(b.refund)) }))
+        .map((b) => ({ label: b.key, value: n(b.gross) }))
       return view(
         axis(
           d.map((b) => b.key),
-          [{ name: '净消费', data: d.map((b) => present(b, b.gross.minus(b.refund))) }],
+          [{ name: '支出总额', data: d.map((b) => present(b, b.gross)) }],
         ),
         rows,
       )
@@ -342,8 +334,8 @@ export function chartDataset(
         axis(
           d.map((x) => x.key),
           [
-            { name: '真实收入', data: d.map((x) => present(x, x.income)) },
-            { name: '消费总额', data: d.map((x) => present(x, x.gross)) },
+            { name: '收入（正数）', data: d.map((x) => present(x, x.inflow)) },
+            { name: '支出（负数）', data: d.map((x) => present(x, x.outflow)) },
           ],
         ),
         dailyRows((b) => b.income.plus(b.gross)),
@@ -352,10 +344,7 @@ export function chartDataset(
       return view(
         axis(
           d.map((x) => x.key),
-          [
-            { name: '资金净流', data: d.map((x) => present(x, x.inflow.minus(x.outflow))) },
-            { name: '真实结余', data: d.map((x) => present(x, x.income.minus(x.net))) },
-          ],
+          [{ name: '结余', data: d.map((x) => present(x, x.inflow.minus(x.outflow))) }],
         ),
         dailyRows((b) => b.inflow.minus(b.outflow)),
       )
@@ -363,7 +352,7 @@ export function chartDataset(
       return view(
         axis(
           w.map((x) => x.key),
-          [{ name: '消费总额', data: w.map((x) => n(x.gross)) }],
+          [{ name: '支出总额', data: w.map((x) => n(x.gross)) }],
         ),
         w.map((x) => ({ label: x.key, value: n(x.gross) })),
       )
@@ -371,7 +360,7 @@ export function chartDataset(
       return view(
         axis(
           m.map((x) => x.key),
-          [{ name: '消费总额', type: 'line', data: m.map((x) => n(x.gross)) }],
+          [{ name: '支出总额', type: 'line', data: m.map((x) => n(x.gross)) }],
         ),
         monthRows((b) => b.gross),
       )
@@ -380,8 +369,8 @@ export function chartDataset(
         axis(
           m.map((x) => x.key),
           [
-            { name: '真实收入', data: m.map((x) => n(x.income)) },
-            { name: '消费总额', data: m.map((x) => n(x.gross)) },
+            { name: '收入（正数）', data: m.map((x) => n(x.inflow)) },
+            { name: '支出（负数）', data: m.map((x) => n(x.outflow)) },
           ],
         ),
         monthRows((b) => b.income.plus(b.gross)),
@@ -390,16 +379,16 @@ export function chartDataset(
       return view(
         axis(
           m.map((x) => x.key),
-          [{ name: '真实结余', data: m.map((x) => n(x.income.minus(x.net))) }],
+          [{ name: '结余', data: m.map((x) => n(x.inflow.minus(x.outflow))) }],
         ),
-        monthRows((b) => b.income.minus(b.net)),
+        monthRows((b) => b.inflow.minus(b.outflow)),
       )
     case 'C08': {
       const rows = m
         .filter((x) => x.income.gt(0))
         .map((x) => ({
           label: x.key,
-          value: n(x.income.minus(x.net).div(x.income).mul(100)),
+          value: n(x.inflow.minus(x.outflow).div(x.inflow).mul(100)),
         }))
       return view(
         axis(
@@ -408,7 +397,7 @@ export function chartDataset(
             {
               name: '结余率',
               type: 'line',
-              data: m.map((x) => (x.income.gt(0) ? n(x.income.minus(x.net).div(x.income).mul(100)) : null)),
+              data: m.map((x) => (x.inflow.gt(0) ? n(x.inflow.minus(x.outflow).div(x.inflow).mul(100)) : null)),
             },
           ],
           false,
@@ -452,7 +441,7 @@ export function chartDataset(
           rows.map((x) => x.label),
           [
             {
-              name: '累计净消费',
+              name: '累计支出',
               type: 'line',
               area: true,
               data: rows.map((x, i) => (monthDays.slice(0, i + 1).every((v) => v.covered) ? x.value : null)),
@@ -492,7 +481,7 @@ export function chartDataset(
       return view(
         axis(
           rows.map((x) => x.label),
-          [{ name: '年度累计净消费', type: 'line', area: true, data: rows.map((x) => x.value) }],
+          [{ name: '年度累计支出', type: 'line', area: true, data: rows.map((x) => x.value) }],
         ),
         rows,
       )
@@ -503,7 +492,7 @@ export function chartDataset(
         (k) => categoryLabel(k, ledger.categories),
         (k) => categoryColor(k, ledger),
       )
-      return view(pie(rows, '消费总额'), rows)
+      return view(pie(rows, '支出总额'), rows)
     }
     case 'C14': {
       const rows = basicRows(
@@ -580,13 +569,13 @@ export function chartDataset(
         values[day === 0 ? 6 : day - 1] = values[day === 0 ? 6 : day - 1].plus(b.gross)
       }
       const rows = days.map((label, i) => ({ label, value: n(values[i]) }))
-      return view(axis(days, [{ name: '消费总额', data: rows.map((x) => x.value) }]), rows)
+      return view(axis(days, [{ name: '支出总额', data: rows.map((x) => x.value) }]), rows)
     }
     case 'C24': {
       const matrix = new Map<string, number>()
       let count = 0
-      for (const { tx, annotation } of analytics.rows)
-        if (annotation?.nature === 'expense' && tx.transactionTime) {
+      for (const { tx } of analytics.rows)
+        if (moneyDecimal(tx.amount).lt(0) && tx.transactionTime) {
           const day = new Date(`${tx.bookingDate}T00:00:00Z`).getUTCDay()
           const key = `${day === 0 ? 6 : day - 1}-${Number(tx.transactionTime.slice(0, 2))}`
           matrix.set(key, (matrix.get(key) ?? 0) + n(moneyDecimal(tx.amount).abs()))
@@ -634,11 +623,8 @@ export function chartDataset(
     case 'C26': {
       const bounds = [0, 20, 50, 100, 200, 500, 1000, Infinity]
       const counts = Array(7).fill(0) as number[]
-      for (const { tx, annotation } of analytics.rows)
-        if (
-          (annotation?.nature === 'expense' || annotation?.nature === 'fee_or_interest_expense') &&
-          moneyDecimal(tx.amount).lt(0)
-        ) {
+      for (const { tx } of analytics.rows)
+        if (moneyDecimal(tx.amount).lt(0)) {
           const v = n(moneyDecimal(tx.amount).abs())
           const i = bounds.findIndex((b, j) => j < bounds.length - 1 && v >= b && v < bounds[j + 1])
           if (i >= 0) counts[i]++
@@ -657,7 +643,7 @@ export function chartDataset(
     }
     case 'C28': {
       const rows = analytics.rows
-        .filter(({ tx, annotation }) => annotation?.nature === 'expense' && moneyDecimal(tx.amount).lt(0))
+        .filter(({ tx }) => moneyDecimal(tx.amount).lt(0))
         .map(({ tx }) => ({ label: tx.bookingDate, value: n(moneyDecimal(tx.amount).abs()) }))
       return view(
         {
@@ -672,11 +658,7 @@ export function chartDataset(
     }
     case 'C29': {
       const rows = analytics.rows
-        .filter(
-          ({ tx, annotation }) =>
-            (annotation?.nature === 'expense' || annotation?.nature === 'fee_or_interest_expense') &&
-            moneyDecimal(tx.amount).lt(0),
-        )
+        .filter(({ tx }) => moneyDecimal(tx.amount).lt(0))
         .map(({ tx }) => ({
           label: `${tx.bookingDate} · ${tx.counterpartyName || tx.summary || '未知'}`,
           value: n(moneyDecimal(tx.amount).abs()),
@@ -718,10 +700,10 @@ export function chartDataset(
         label: b.key,
         value: analytics.rows
           .filter(
-            ({ tx, annotation }) =>
+            ({ tx }) =>
               tx.counterpartyName === merchant &&
               monthKey(tx.bookingDate) === b.key &&
-              annotation?.nature === 'expense',
+              moneyDecimal(tx.amount).lt(0),
           )
           .reduce((a, { tx }) => a + n(moneyDecimal(tx.amount).abs()), 0),
       }))
@@ -755,15 +737,15 @@ export function chartDataset(
     }
     case 'C35': {
       const rows = analytics.balances
-        .filter((x) => x.value)
+        .filter((x) => x.value !== null)
         .map((x) => ({
           label: x.account.displayName,
           value: n(moneyDecimal(x.value)),
           extra: `截至 ${x.date}`,
         }))
-      const hasNegative = rows.some((row) => row.value < 0)
+      const useBars = rows.some((row) => row.value <= 0)
       return view(
-        hasNegative
+        useBars
           ? axis(
               rows.map((row) => row.label),
               [
@@ -776,7 +758,7 @@ export function chartDataset(
               rows.filter((row) => row.value > 0),
               '账户余额',
             ),
-        rows.filter((row) => hasNegative || row.value > 0),
+        rows,
         '没有可确定的账户余额',
       )
     }
@@ -874,13 +856,13 @@ export function chartDataset(
       const rows = [...analytics.banks]
         .filter(([, v]) => v.expense.gt(0))
         .map(([label, v]) => ({ label, value: n(v.expense) }))
-      return view(pie(rows, '消费总额'), rows)
+      return view(pie(rows, '支出总额'), rows)
     }
     case 'C40': {
       const rows = [...analytics.revenueSources]
         .filter(([, v]) => v.gt(0))
         .map(([k, v]) => ({ label: categoryLabel(k, ledger.categories), value: n(v) }))
-      return view(pie(rows, '真实收入'), rows)
+      return view(pie(rows, '收入（正数）'), rows)
     }
     case 'C48': {
       const counts = new Map<string, number>()
@@ -911,11 +893,11 @@ export function chartDataset(
         axis(
           y.map((x) => x.key),
           [
-            { name: '真实收入', data: y.map((x) => n(x.income)) },
-            { name: '净消费', data: y.map((x) => n(x.net)) },
+            { name: '收入（正数）', data: y.map((x) => n(x.inflow)) },
+            { name: '支出（负数）', data: y.map((x) => n(x.outflow)) },
           ],
         ),
-        y.map((x) => ({ label: x.key, value: n(x.income.minus(x.net)) })),
+        y.map((x) => ({ label: x.key, value: n(x.inflow.minus(x.outflow)) })),
       )
     default:
       return { option: null, rows: [], reason: '此分析视图需要更多数据或尚未实现' }

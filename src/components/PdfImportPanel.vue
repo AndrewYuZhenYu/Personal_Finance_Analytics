@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { onBeforeUnmount, ref } from 'vue'
 import { useLedgerStore } from '../stores/ledger'
 
 type PdfEntry = {
@@ -42,7 +42,17 @@ const tally = ref({ ok: 0, failed: 0, review: 0, duplicate: 0, unknown: 0 })
 let serial = 0
 let probeWorker: Worker | null = null
 let convertWorker: Worker | null = null
-const checking = computed(() => entries.value.some((entry) => entry.needsPassword === null))
+let probeTimer: ReturnType<typeof setTimeout> | null = null
+function stopProbeWorker() {
+  probeWorker?.terminate()
+  probeWorker = null
+  if (probeTimer) clearTimeout(probeTimer)
+  probeTimer = null
+  for (const entry of entries.value.filter((item) => item.needsPassword === null)) {
+    entry.needsPassword = 'unknown'
+    entry.detail = '密码预检未完成；可直接转换，遇到加密文件时再输入密码'
+  }
+}
 const stages: Record<string, string> = {
   reading: '读取文件', extracting: '提取页面', normalizing: '整理流水', ok: '转换成功',
   review: '需要核对', no_transactions: '未提取到交易', duplicate: '重复文件，已跳过',
@@ -61,12 +71,7 @@ function ensureProbeWorker(): Worker {
   worker.onmessage = (event: MessageEvent<PdfMessage>) => {
     if (probeWorker !== worker) return
     if (event.data.type === 'init_error') {
-      worker.terminate()
-      probeWorker = null
-      for (const pending of entries.value.filter((item) => item.needsPassword === null)) {
-        pending.needsPassword = 'unknown'
-        pending.detail = event.data.error || '无法预检，转换时再次检查'
-      }
+      stopProbeWorker()
       return
     }
     const entry = entries.value.find((item) => item.id === event.data.id)
@@ -78,14 +83,13 @@ function ensureProbeWorker(): Worker {
       entry.needsPassword = 'unknown'
       entry.detail = '无法预检，转换时再次检查'
     }
+    if (!entries.value.some((item) => item.needsPassword === null) && probeTimer) {
+      clearTimeout(probeTimer)
+      probeTimer = null
+    }
   }
   worker.onerror = () => {
-    worker.terminate()
-    probeWorker = null
-    for (const entry of entries.value.filter((item) => item.needsPassword === null)) {
-      entry.needsPassword = 'unknown'
-      entry.detail = '无法预检，转换时再次检查'
-    }
+    stopProbeWorker()
   }
   return worker
 }
@@ -104,6 +108,8 @@ function addFiles(files: FileList | File[]) {
       entry.detail = '无法预检，转换时再次检查'
     }
   }
+  if (entries.value.some((entry) => entry.needsPassword === null) && !probeTimer)
+    probeTimer = setTimeout(stopProbeWorker, 15000)
   message.value = incoming.length > pdfs.length ? '已忽略非 PDF 文件；其他文件已追加。' : pdfs.length ? '文件已追加，已填写的密码保持不变。' : '请选择 PDF 文件。'
 }
 function selectFiles(event: Event) {
@@ -125,8 +131,7 @@ function clearFiles() {
   if (busy.value) return
   for (const entry of entries.value) entry.password = ''
   entries.value = []
-  probeWorker?.terminate()
-  probeWorker = null
+  stopProbeWorker()
   resetResult()
   message.value = '文件列表已清空。'
 }
@@ -171,7 +176,7 @@ function finishResult(batch: PdfEntry[], outcomes: Map<number, string>, converte
   if (autoImport.value && !converted.requiresReview && converted.xlsx && store.mode !== 'demo') sendToDatabase(true)
 }
 function startConversion() {
-  if (busy.value || !entries.value.length || checking.value) return
+  if (busy.value || !entries.value.length) return
   const missing = entries.value.filter((entry) => entry.needsPassword === true && !entry.password)
   if (missing.length) {
     for (const entry of missing) entry.detail = '缺少密码：请填写后再转换'
@@ -179,6 +184,7 @@ function startConversion() {
     return
   }
   resetResult()
+  stopProbeWorker()
   message.value = ''
   const batch = [...entries.value]
   const outcomes = new Map<number, string>()
@@ -252,7 +258,7 @@ function sendToDatabase(automatic = false) {
 }
 onBeforeUnmount(() => {
   stopConversion()
-  probeWorker?.terminate()
+  stopProbeWorker()
   for (const entry of entries.value) entry.password = ''
 })
 </script>
@@ -286,7 +292,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
     <div class="pdf-actions button-row">
-      <button class="primary" type="button" :disabled="busy || checking || !entries.length" @click="startConversion">{{ busy ? '正在转换…' : '开始转换' }}</button>
+      <button class="primary" type="button" :disabled="busy || !entries.length" @click="startConversion">{{ busy ? '正在转换…' : '开始转换' }}</button>
       <button class="ghost" type="button" :disabled="!busy" @click="cancelConversion">取消</button>
       <button class="ghost" type="button" :disabled="busy || !entries.length" @click="clearFiles">清空文件</button>
       <label class="checkbox"><input v-model="autoImport" type="checkbox" :disabled="busy" />转换无异常时自动入库</label>
