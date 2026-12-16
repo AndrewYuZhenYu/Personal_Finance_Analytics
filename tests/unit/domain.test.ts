@@ -182,6 +182,10 @@ describe('统一统计引擎', () => {
     expect(c13.rows.reduce((s, x) => s + x.value, 0)).toBe(235)
     const c26 = chartDataset('C26', a, ledger, filter)
     expect(c26.rows.reduce((s, x) => s + x.value, 0)).toBe(6)
+    const c06 = chartDataset('C06', a, ledger, filter)
+    expect(c06.rows[0].label).toBe('2026-01（部分）')
+    expect(c06.rows[0].value).toBe(775)
+    expect(c06.rows[0].extra).toContain('统计 2026-01-01 至 2026-01-05')
     expect(p0Charts.length).toBeGreaterThan(30)
   })
   it('全部 P0 图表在固定合成账本下可生成数据或解释空状态', () => {
@@ -346,7 +350,7 @@ describe('关联与余额核对', () => {
     const { ledger, filter } = sample()
     ledger.annotations[2].nature = 'unknown'
     ledger.annotations[3].nature = 'unknown'
-    ledger.transactions[2].counterpartyName = '余震宇'
+    ledger.transactions[2].counterpartyName = '收款人：余震宇 (尾号1234)'
     expect([...internalTransferIds(ledger)].sort()).toEqual(['tx-2', 'tx-3'])
     expect(aggregate(ledger, filter).excludedTransferCount).toBe(2)
     ledger.transactions.push({ ...ledger.transactions[3], txId: 'competing' })

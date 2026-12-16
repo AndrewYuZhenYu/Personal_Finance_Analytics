@@ -2,7 +2,7 @@ import type { EChartsOption } from 'echarts'
 import Decimal from 'decimal.js'
 import type { Analytics, Bucket } from '../domain/analytics'
 import { categoryLabel } from '../domain/analytics'
-import { datesBetween, monthKey } from '../domain/dates'
+import { datesBetween, localToday, monthKey } from '../domain/dates'
 import { moneyDecimal } from '../domain/money'
 import { latestBalanceTransaction } from '../domain/balances'
 import type { DateFilter, Ledger, Transaction } from '../domain/types'
@@ -313,7 +313,17 @@ export function chartDataset(
     y = analytics.yearly
   const dailyRows = (get: (b: Bucket) => Decimal) =>
     d.filter((b) => b.count || b.covered).map((b) => ({ label: b.key, value: n(get(b)) }))
-  const monthRows = (get: (b: Bucket) => Decimal) => m.map((b) => ({ label: b.key, value: n(get(b)) }))
+  const monthDisplay = (key: string) => {
+    const first = `${key}-01`
+    const [year, month] = key.split('-').map(Number)
+    const last = new Date(Date.UTC(year, month, 0)).toISOString().slice(0, 10)
+    const start = filter.from && filter.from > first ? filter.from : first
+    const to = filter.to || localToday()
+    const end = to < last ? to : last
+    return { label: start > first || end < last ? `${key}（部分）` : key, extra: `${start} 至 ${end}` }
+  }
+  const monthRows = (get: (b: Bucket) => Decimal) => m.map((b) => ({ ...monthDisplay(b.key), value: n(get(b)) }))
+  const monthLabels = m.map((b) => monthDisplay(b.key).label)
   const monthBase = m.at(-1)?.key ?? ''
   const monthDays = d.filter((b) => b.key.startsWith(monthBase))
   switch (id) {
@@ -338,7 +348,11 @@ export function chartDataset(
             { name: '支出（负数）', data: d.map((x) => present(x, x.outflow)) },
           ],
         ),
-        dailyRows((b) => b.income.plus(b.gross)),
+        d.filter((b) => b.count || b.covered).map((b) => ({
+          label: b.key,
+          value: n(b.inflow.minus(b.outflow)),
+          extra: `收入 ${n(b.inflow)}；支出 ${n(b.outflow)}`,
+        })),
       )
     case 'C03':
       return view(
@@ -359,7 +373,7 @@ export function chartDataset(
     case 'C05':
       return view(
         axis(
-          m.map((x) => x.key),
+          monthLabels,
           [{ name: '支出总额', type: 'line', data: m.map((x) => n(x.gross)) }],
         ),
         monthRows((b) => b.gross),
@@ -367,18 +381,22 @@ export function chartDataset(
     case 'C06':
       return view(
         axis(
-          m.map((x) => x.key),
+          monthLabels,
           [
             { name: '收入（正数）', data: m.map((x) => n(x.inflow)) },
             { name: '支出（负数）', data: m.map((x) => n(x.outflow)) },
           ],
         ),
-        monthRows((b) => b.income.plus(b.gross)),
+        m.map((b) => ({
+          ...monthDisplay(b.key),
+          value: n(b.inflow.minus(b.outflow)),
+          extra: `收入 ${n(b.inflow)}；支出 ${n(b.outflow)}；统计 ${monthDisplay(b.key).extra}`,
+        })),
       )
     case 'C07':
       return view(
         axis(
-          m.map((x) => x.key),
+          monthLabels,
           [{ name: '结余', data: m.map((x) => n(x.inflow.minus(x.outflow))) }],
         ),
         monthRows((b) => b.inflow.minus(b.outflow)),
@@ -387,12 +405,12 @@ export function chartDataset(
       const rows = m
         .filter((x) => x.income.gt(0))
         .map((x) => ({
-          label: x.key,
+          ...monthDisplay(x.key),
           value: n(x.inflow.minus(x.outflow).div(x.inflow).mul(100)),
         }))
       return view(
         axis(
-          m.map((x) => x.key),
+          monthLabels,
           [
             {
               name: '结余率',
