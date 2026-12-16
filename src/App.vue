@@ -1,6 +1,8 @@
 <script setup lang="ts">
+import { deriveTransactionFacts, needsExpenseCategory } from './domain/transactionFacts'
 import { computed, defineAsyncComponent, onMounted, ref, watch } from 'vue'
 import Decimal from 'decimal.js'
+import { matchesExpenseRule } from './domain/categories'
 import {
   LayoutDashboard,
   ChartNoAxesCombined,
@@ -34,7 +36,7 @@ const CategoryManager = defineAsyncComponent(() => import('./components/Category
 import { chartRegistry, p0Charts } from './charts/registry'
 import { selected } from './domain/analytics'
 import { backupBlob, downloadBlob, exportCsv, exportStandardXlsx, validateBackup } from './domain/backup'
-import { categoryName, merchantKeyFor, normalizeMerchantRule } from './domain/categories'
+import { categoryName, merchantKeyFor } from './domain/categories'
 import { addDays, localToday } from './domain/dates'
 import { formatAmount, moneyDecimal } from './domain/money'
 import type {
@@ -46,7 +48,6 @@ import type {
   Coverage,
   Ledger,
   Link,
-  Nature,
   Rule,
   Transaction,
 } from './domain/types'
@@ -86,19 +87,16 @@ const ledgerPage = ref(1),
 const checked = ref<string[]>([]),
   drawerTx = ref<Transaction | null>(null),
   drillLabel = ref('')
-const editNature = ref<Nature>('unknown'),
-  editCategory = ref(''),
+const editCategory = ref(''),
   editNote = ref(''),
   editError = ref('')
 const correctionField = ref<'amount' | 'balance' | 'bookingDate'>('amount'),
   correctionValue = ref(''),
   correctionReason = ref(''),
   correctionError = ref('')
-const bulkNature = ref<Nature>('expense'),
-  bulkCategory = ref('')
+const bulkCategory = ref('')
 const ruleField = ref<'summary' | 'counterpartyName' | 'channel' | 'merchantKey'>('merchantKey'),
   ruleValue = ref(''),
-  ruleNature = ref<Nature>('expense'),
   ruleCategory = ref(''),
   rulePriority = ref(20)
 const merchantCategory = ref<Record<string, string>>({}),
@@ -111,7 +109,7 @@ const restoreFile = ref<File | null>(null),
   restorePlan = ref<Ledger | null>(null),
   restoreMode = ref<'merge' | 'replace'>('merge'),
   feedback = ref('')
-const preset = ref('近90日')
+const preset = ref('全部')
 const today = localToday()
 const title = computed(() => nav.find((x) => x.id === page.value)?.name ?? '')
 const subtitle = computed(
@@ -130,7 +128,7 @@ const subtitle = computed(
     })[page.value],
 )
 const filteredRows = computed(() =>
-  selected(store.ledger, store.filter).sort((a, b) => {
+  selected(store.ledger, store.filter, true).sort((a, b) => {
     const date = a.tx.bookingDate.localeCompare(b.tx.bookingDate)
     const amount = moneyDecimal(a.tx.amount).comparedTo(moneyDecimal(b.tx.amount))
     return ledgerSort.value === 'date-desc'
@@ -144,27 +142,13 @@ const filteredRows = computed(() =>
 )
 const pagedRows = computed(() => filteredRows.value.slice((ledgerPage.value - 1) * 50, ledgerPage.value * 50))
 const pendingRows = computed(() => {
-  const refunds = new Set(
-    store.ledger.links
-      .filter((l) => l.status === 'confirmed' && l.type === 'refund')
-      .flatMap((l) => l.txIds.slice(1)),
-  )
-  return store.analytics.rows.filter(
-    (x) =>
-      !x.annotation ||
-      x.annotation.nature === 'unknown' ||
-      x.annotation.classificationStatus === 'conflict' ||
-      (x.annotation.nature === 'expense' && !x.annotation.categoryId) ||
-      (x.annotation.nature === 'refund' && !refunds.has(x.tx.txId)) ||
-      x.tx.quality.length,
-  )
+  const annotations = new Map(store.ledger.annotations.map(a => [a.txId, a]))
+  return store.ledger.transactions.map(tx => ({ tx, annotation: annotations.get(tx.txId) }))
+    .filter(({ tx, annotation }) => needsExpenseCategory(tx, annotation, store.ledger.categories, store.ledger.settings.ownerName))
 })
 const pendingMerchantGroups = computed(() => {
   const groups = new Map<string, { key: string; count: number; amount: Decimal; ids: string[] }>()
   for (const row of pendingRows.value) {
-    if (row.annotation?.manualLocked || moneyDecimal(row.tx.amount).gte(0) ||
-      !['unknown', 'expense', 'fee_or_interest_expense'].includes(row.annotation?.nature ?? 'unknown') ||
-      row.annotation?.categoryId) continue
     const key = row.annotation?.merchantKey ?? merchantKeyFor(row.tx, store.ledger.accounts)
     if (!key) continue
     const current = groups.get(key) ?? { key, count: 0, amount: new Decimal(0), ids: [] }
@@ -173,7 +157,9 @@ const pendingMerchantGroups = computed(() => {
     current.amount = current.amount.plus(moneyDecimal(row.tx.amount).abs())
     groups.set(key, current)
   }
-  return [...groups.values()].sort((a, b) => b.count - a.count || b.amount.comparedTo(a.amount))
+  const initial = [...groups.values()].sort((a, b) => b.count - a.count || b.amount.comparedTo(a.amount) || a.key.localeCompare(b.key))
+  for (const group of initial) if (!merchantOrder.has(group.key)) merchantOrder.set(group.key, merchantOrder.size)
+  return initial.sort((a, b) => merchantOrder.get(a.key)! - merchantOrder.get(b.key)!)
 })
 const chartGroups = ['全部', ...new Set(chartRegistry.filter((x) => x.priority === 'P0').map((x) => x.group))]
 const visibleCharts = computed(() =>
@@ -199,41 +185,49 @@ const drillRows = computed(() => {
     )
     .slice(0, 100)
 })
-const categoryOptions = computed(() =>
-  store.ledger.categories.filter(
-    (c) =>
-      !c.archived &&
-      c.kind ===
-        (editNature.value === 'income' || editNature.value === 'investment_gain' ? 'income' : 'expense'),
-  ),
-)
-const rulePreview = computed(
-  () =>
-    store.ledger.transactions.filter((tx) => {
-      const field = ruleField.value
-      const text = field === 'merchantKey'
-        ? merchantKeyFor(tx, store.ledger.accounts) ?? ''
-        : tx[field].toLowerCase()
-      const target = field === 'merchantKey'
-        ? normalizeMerchantRule(ruleValue.value) ?? ''
-        : ruleValue.value.trim().toLowerCase()
-      return (
-        target &&
-        (field === 'merchantKey' ? text === target : text.includes(target)) &&
-        !store.ledger.annotations.find((a) => a.txId === tx.txId)?.manualLocked
-      )
-    }).length,
-)
+const categoryOptions = computed(() => store.ledger.categories.filter(c => !c.archived && c.kind === 'expense')
+  .sort((a, b) => a.order - b.order || a.name.localeCompare(b.name)))
+const drawerEligible = computed(() => {
+  if (!drawerTx.value) return false
+  const facts = deriveTransactionFacts(drawerTx.value, store.ledger.settings.ownerName)
+  return facts.included && facts.direction === 'outflow'
+})
+const rulePreview = computed(() => store.ledger.transactions.filter(tx =>
+  matchesExpenseRule(tx, { field: ruleField.value, operator: ruleField.value === 'merchantKey' ? 'exact' : 'includes', value: ruleValue.value }, store.ledger.accounts, store.ledger.settings.ownerName) &&
+  !store.ledger.annotations.find(a => a.txId === tx.txId)?.manualLocked).length)
+const bulkSaving = ref(false), ruleSaving = ref(false), txSaving = ref(false)
+const merchantSaving = ref<Record<string, boolean>>({}), merchantErrors = ref<Record<string, string>>({})
+const newCategoryName = ref(''), newCategorySaving = ref(false)
+async function addInlineCategory() {
+  if (newCategorySaving.value) return
+  newCategorySaving.value = true
+  try {
+    const id = await store.addCategory(newCategoryName.value, 'expense', null, '#4779b9')
+    const group = pendingMerchantGroups.value.find(group => !merchantSaving.value[group.key] && !merchantCategory.value[group.key])
+    if (group) merchantCategory.value[group.key] = id
+    newCategoryName.value = ''
+    feedback.value = '支出类别已新增，可立即选择'
+  } catch (error) { feedback.value = error instanceof Error ? error.message : '新增失败' }
+  finally { newCategorySaving.value = false }
+}
+const merchantOrder = new Map<string, number>()
+function resultMessage(result: { succeeded: string[]; conflicts: string[]; failed: string[]; errors: string[] }) {
+  return `成功 ${result.succeeded.length} 笔，冲突 ${result.conflicts.length} 笔，失败/待核对 ${result.failed.length} 笔${result.errors.length ? '；' + result.errors.join('；') : ''}`
+}
 watch(
   () => store.filter,
   () => {
     ledgerPage.value = 1
+    checked.value = []
   },
   { deep: true },
 )
 watch(page, () => {
   mobileNav.value = false
-  feedback.value = ''
+})
+watch(() => [store.mode, store.cloudUid], () => {
+  checked.value = []; drawerTx.value = null; merchantOrder.clear()
+  merchantCategory.value = {}; merchantRemember.value = {}; merchantErrors.value = {}
 })
 onMounted(() => {
   document.documentElement.dataset.theme = store.ledger.settings.theme
@@ -250,8 +244,21 @@ watch(
 function amount(v: Parameters<typeof formatAmount>[0], currency = store.filter.currency) {
   return formatAmount(v, currency, store.ledger.settings.privacy)
 }
+const ownerNameDraft = ref('')
+const ownerNameSaving = ref(false)
+async function saveOwnerName() {
+  const name = ownerNameDraft.value.trim().normalize('NFKC')
+  if (name.length > 80) { feedback.value = '本人姓名不能超过80字'; return }
+  const settings = store.ledger.settings
+  const oldName = settings.ownerName
+  ownerNameSaving.value = true
+  try { settings.ownerName = name; await store.persist(); feedback.value = '本人姓名已保存'; ownerNameDraft.value = '' }
+  catch (e) { if (oldName === undefined) delete settings.ownerName; else settings.ownerName = oldName; feedback.value = e instanceof Error ? e.message : '保存失败' }
+  finally { ownerNameSaving.value = false }
+}
 function setPreset(value: string) {
   preset.value = value
+  if (value === '自定义') return
   const date = new Date(`${today}T00:00:00Z`)
   const weekday = date.getUTCDay()
   const previousMonth = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() - 1, 1))
@@ -288,6 +295,7 @@ function clearFilters() {
     accountIds: [],
     currency: store.ledger.settings.currency,
     nature: '',
+    direction: '',
     categoryId: '',
     merchant: '',
     search: '',
@@ -297,7 +305,6 @@ function clearFilters() {
 function openTx(tx: Transaction) {
   drawerTx.value = tx
   const a = store.ledger.annotations.find((x) => x.txId === tx.txId)
-  editNature.value = a?.nature ?? 'unknown'
   editCategory.value = a?.categoryId ?? ''
   editNote.value = a?.userNote ?? ''
   editError.value = ''
@@ -322,29 +329,35 @@ async function saveCorrection() {
   }
 }
 async function saveTx() {
-  if (!drawerTx.value) return
+  if (!drawerTx.value || txSaving.value) return
+  txSaving.value = true
+  const tx = drawerTx.value
   try {
-    await store.updateAnnotation(drawerTx.value.txId, {
-      nature: editNature.value,
-      categoryId: editCategory.value || null,
+    const old = store.ledger.annotations.find(a => a.txId === tx.txId)
+    await store.updateAnnotation(tx.txId, {
+      ...(drawerEligible.value && editCategory.value !== (old?.categoryId ?? '') ? { categoryId: editCategory.value || null } : {}),
       userNote: editNote.value,
     })
     feedback.value = '交易分类与备注已保存'
-    drawerTx.value = null
-  } catch (e) {
-    editError.value = e instanceof Error ? e.message : '保存失败'
-  }
+    if (drawerTx.value === tx) drawerTx.value = null
+  } catch (e) { editError.value = e instanceof Error ? e.message : '保存失败' }
+  finally { txSaving.value = false }
 }
 async function applyBulk() {
-  if (!checked.value.length) return
-  await store.bulkClassify(checked.value, bulkNature.value, bulkCategory.value || null)
-  feedback.value = `已确认 ${checked.value.length} 笔交易`
-  checked.value = []
+  if (!checked.value.length || bulkSaving.value) return
+  bulkSaving.value = true
+  const ids = [...checked.value], category = bulkCategory.value
+  try {
+    const result = await store.applyCategoryBatch(ids, category)
+    feedback.value = `${resultMessage(result)}；跳过 ${result.skipped.length} 笔（仅处理非本人负数）`
+    checked.value = [...result.failed, ...result.conflicts]
+  } catch (e) { feedback.value = e instanceof Error ? e.message : '批量分类失败' }
+  finally { bulkSaving.value = false }
 }
 async function saveRule() {
   if (!ruleValue.value.trim()) return
   try {
-    if (ruleField.value === 'merchantKey' && (!ruleCategory.value || ruleNature.value !== 'expense'))
+    if (!ruleCategory.value)
       throw new Error('标准化商户规则必须选择一项支出类别')
     await store.addRule({
       enabled: true,
@@ -352,7 +365,7 @@ async function saveRule() {
       field: ruleField.value,
       operator: ruleField.value === 'merchantKey' ? 'exact' : 'includes',
       value: ruleValue.value.trim(),
-      nature: ruleNature.value,
+      nature: 'expense',
       categoryId: ruleCategory.value || null,
     })
     feedback.value = `规则已保存，预计可影响 ${rulePreview.value} 笔未锁定记录。点击“应用规则”后生效。`
@@ -362,13 +375,19 @@ async function saveRule() {
   }
 }
 async function confirmMerchant(key: string) {
+  if (merchantSaving.value[key]) return
+  const ids = [...(pendingMerchantGroups.value.find(group => group.key === key)?.ids ?? [])]
+  const category = merchantCategory.value[key], remember = merchantRemember.value[key] !== false
+  merchantSaving.value[key] = true
+  merchantErrors.value[key] = ''
   try {
-    const ids = pendingMerchantGroups.value.find((group) => group.key === key)?.ids ?? []
-    const count = await store.confirmMerchantGroup(key, merchantCategory.value[key], merchantRemember.value[key] !== false, ids)
-    feedback.value = `已确认 ${count} 笔同商户支出${merchantRemember.value[key] === false ? '' : '，以后导入时沿用此规则'}`
-  } catch (error) {
-    feedback.value = error instanceof Error ? error.message : '同商户确认失败'
-  }
+    const result = await store.confirmMerchantGroup(key, category, remember, ids)
+    const message = `${resultMessage(result)}；${result.ruleSaved ? '未来规则已保存' : remember ? '未来规则未保存' : '仅本次分类'}${result.ruleError ? '：' + result.ruleError : ''}`
+    feedback.value = message
+    if (result.failed.length || result.conflicts.length || result.ruleError) merchantErrors.value[key] = message
+    else { delete merchantCategory.value[key]; delete merchantRemember.value[key] }
+  } catch (error) { merchantErrors.value[key] = error instanceof Error ? error.message : '同商户确认失败' }
+  finally { merchantSaving.value[key] = false }
 }
 async function addCoverage() {
   if (
@@ -503,11 +522,13 @@ function openMerchant(name: string) {
 }
 async function applyRulesAndNotify() {
   try {
-    await store.applyRules()
-    feedback.value = '规则已应用，已锁定记录未被覆盖'
+    if (ruleSaving.value) return
+    ruleSaving.value = true
+    const result = await store.applyRules()
+    feedback.value = resultMessage(result)
   } catch (error) {
     feedback.value = error instanceof Error ? error.message : '规则应用失败'
-  }
+  } finally { ruleSaving.value = false }
 }
 function openDrillTransaction(tx: Transaction) {
   drillLabel.value = ''
@@ -625,7 +646,8 @@ function openDrillTransaction(tx: Transaction) {
             </button>
           </div>
         </div>
-        <section class="filter-panel">
+        <p v-if="!store.ledger.settings.ownerName" role="status" class="muted">尚未配置本人姓名，当前收支未排除本人互转。请到设置填写户名并保存。</p>
+        <section v-if="!['data', 'settings', 'classification'].includes(page)" class="filter-panel">
           <div class="filter-top">
             <div class="filter-title"><ListFilter :size="17" /> 全局筛选 <span>所有图表与明细共用</span></div>
             <button class="text-button" type="button" @click="clearFilters">
@@ -696,11 +718,11 @@ function openDrillTransaction(tx: Transaction) {
           ><div class="kpi-grid">
             <div class="kpi-card featured">
               <span>收入（正数）</span><strong>{{ amount(store.analytics.inflow) }}</strong
-              ><small>正数交易相加，已排除本人账户互转</small>
+              ><small>正数交易相加；本人互转按姓名配置识别</small>
             </div>
             <div class="kpi-card">
               <span>支出（负数）</span><strong>{{ amount(store.analytics.outflow) }}</strong
-              ><small>{{ store.analytics.expenseCount }} 笔负数交易，已排除本人账户互转</small>
+              ><small>{{ store.analytics.expenseCount }} 笔负数交易；本人互转按姓名配置识别</small>
             </div>
             <div class="kpi-card">
               <span>交易笔数</span><strong>{{ store.analytics.rows.length }} 笔</strong
@@ -708,7 +730,7 @@ function openDrillTransaction(tx: Transaction) {
             </div>
             <div class="kpi-card">
               <span>结余</span><strong>{{ amount(store.analytics.surplus) }}</strong
-              ><small>收入与支出相加，已排除本人账户互转</small>
+              ><small>收入减支出；本人互转按姓名配置识别</small>
             </div>
             <div class="kpi-card">
               <span>日均支出</span
@@ -718,8 +740,8 @@ function openDrillTransaction(tx: Transaction) {
               ><small>{{ store.analytics.confirmedDays }} 个确认覆盖日</small>
             </div>
             <div class="kpi-card alert">
-              <span>待确认性质</span><strong>{{ store.analytics.unknownCount }} 笔</strong
-              ><small>待确认流出 {{ amount(store.analytics.unknownOutflow) }}</small>
+              <span>支出待分类</span><strong>{{ store.analytics.pendingCount }} 笔</strong
+              ><small>待分类支出 {{ amount(store.analytics.unknownOutflow) }}</small>
             </div>
           </div>
           <div class="section-heading dashboard-heading">
@@ -982,10 +1004,13 @@ function openDrillTransaction(tx: Transaction) {
             <div class="section-heading">
               <div>
                 <span class="eyebrow">TRANSACTION LEDGER</span>
+                <p v-if="!store.ledger.settings.ownerName" role="status">尚未配置本人姓名，当前未排除本人互转。请到设置填写并保存。</p>
+                <p v-if="store.filter.from && store.filter.to && store.filter.from > store.filter.to" role="alert">起始日期不能晚于结束日期。</p>
                 <h2>
                   交易明细 <span class="count">{{ filteredRows.length }}</span>
                 </h2>
-                <p>性质未知的流水不会自动当作收入或消费。</p>
+                <p>全账本 {{ store.ledger.transactions.length }} 笔；当前统计范围原始 {{ store.analytics.rows.length }} 笔、本人互转 {{ store.analytics.excludedTransferCount }} 笔、纳入收支 {{ store.analytics.flowRows.length }} 笔；未完成批次 {{ store.ledger.batches.filter(b => b.status !== 'complete').length }} 个。</p>
+                <p>收入与支出按金额正负统计，排除已配置姓名的本人互转；分类不改变收支。</p>
               </div>
               <div class="button-row">
                 <button
@@ -1010,31 +1035,15 @@ function openDrillTransaction(tx: Transaction) {
                 ><Search :size="17" /><input
                   v-model="store.filter.search"
                   placeholder="搜索摘要、对手或备注" /></label
-              ><select v-model="store.filter.nature" aria-label="筛选交易性质">
-                <option value="">全部性质</option>
-                <option
-                  v-for="n in [
-                    'expense',
-                    'income',
-                    'internal_transfer',
-                    'refund',
-                    'asset_purchase',
-                    'asset_redemption',
-                    'investment_gain',
-                    'debt_inflow',
-                    'debt_principal_payment',
-                    'credit_card_payment',
-                    'fee_or_interest_expense',
-                    'adjustment',
-                    'unknown',
-                  ]"
-                  :key="n"
-                >
-                  {{ n }}
-                </option></select
+              ><select v-model="store.filter.direction" aria-label="筛选资金方向">
+                <option value="">全部方向</option>
+                <option value="inflow">入账（非本人）</option>
+                <option value="outflow">出账（非本人）</option>
+                <option value="own">本人互转</option>
+                <option value="zero">零金额</option></select
               ><select v-model="store.filter.categoryId" aria-label="筛选分类">
                 <option value="">全部分类</option>
-                <option v-for="c in store.ledger.categories" :key="c.categoryId" :value="c.categoryId">
+                <option v-for="c in categoryOptions" :key="c.categoryId" :value="c.categoryId">
                   {{ c.name }}
                 </option></select
               ><select v-model="ledgerSort" aria-label="排序">
@@ -1046,28 +1055,12 @@ function openDrillTransaction(tx: Transaction) {
             </div>
             <div v-if="checked.length" class="bulk-bar">
               <span>已选择 {{ checked.length }} 笔</span
-              ><select v-model="bulkNature" aria-label="批量交易性质">
-                <option
-                  v-for="n in [
-                    'expense',
-                    'income',
-                    'internal_transfer',
-                    'refund',
-                    'asset_purchase',
-                    'credit_card_payment',
-                    'fee_or_interest_expense',
-                    'unknown',
-                  ]"
-                  :key="n"
-                >
-                  {{ n }}
-                </option></select
               ><select v-model="bulkCategory" aria-label="批量类别">
                 <option value="">无类别</option>
-                <option v-for="c in store.ledger.categories" :key="c.categoryId" :value="c.categoryId">
+                <option v-for="c in categoryOptions" :key="c.categoryId" :value="c.categoryId">
                   {{ c.name }}
                 </option></select
-              ><button class="primary" type="button" @click="applyBulk">确认批量分类</button>
+              ><button class="primary" type="button" :disabled="bulkSaving" @click="applyBulk">{{ bulkSaving ? '正在保存…' : '确认批量分类（仅非本人负数）' }}</button>
             </div>
             <div class="table-scroll">
               <table class="ledger-table">
@@ -1108,7 +1101,7 @@ function openDrillTransaction(tx: Transaction) {
                     </td>
                     <td>
                       <span class="nature-badge" :class="row.annotation?.nature">{{
-                        row.annotation?.nature || 'unknown'
+                        deriveTransactionFacts(row.tx, store.ledger.settings.ownerName).ownTransfer ? '本人互转' : moneyDecimal(row.tx.amount).gt(0) ? '入账' : moneyDecimal(row.tx.amount).lt(0) ? '出账' : '零金额'
                       }}</span><small>{{
                         categoryName(row.annotation?.categoryId ?? null, store.ledger.categories)
                       }}</small>
@@ -1258,16 +1251,20 @@ function openDrillTransaction(tx: Transaction) {
               </div>
               <div v-if="pendingMerchantGroups.length" class="merchant-confirm-list">
                 <h3>同一商户批量确认</h3>
+                <div class="button-row"><input v-model="newCategoryName" maxlength="80" placeholder="新增支出类别名称" :disabled="newCategorySaving" /><button type="button" :disabled="newCategorySaving || !newCategoryName.trim()" @click="addInlineCategory">{{ newCategorySaving ? '正在保存…' : '＋新增支出类别' }}</button></div>
                 <p class="muted">仅按已识别的商户名称归组；支付机构名称和不明确的交易不会自动套用。</p>
+                <TransitionGroup name="merchant" tag="div">
                 <div v-for="group in pendingMerchantGroups" :key="group.key" class="merchant-confirm-row">
                   <div><strong>{{ store.ledger.settings.privacy ? '••••' : group.key }}</strong><small>{{ group.count }} 笔 · {{ amount(group.amount) }}</small></div>
-                  <select v-model="merchantCategory[group.key]" :aria-label="`选择 ${group.key} 的类别`">
+                  <select :disabled="merchantSaving[group.key]" v-model="merchantCategory[group.key]" :aria-label="`选择 ${group.key} 的类别`">
                     <option value="">选择支出类别</option>
-                    <option v-for="category in store.ledger.categories.filter((item) => !item.archived && item.kind === 'expense' && ['meals','drinks','snacks','ecommerce','transport','life','other'].includes(item.categoryId))" :key="category.categoryId" :value="category.categoryId">{{ category.name }}</option>
+                    <option v-for="category in categoryOptions" :key="category.categoryId" :value="category.categoryId">{{ category.name }}</option>
                   </select>
-                  <label class="checkbox"><input type="checkbox" :checked="merchantRemember[group.key] !== false" @change="merchantRemember[group.key] = ($event.target as HTMLInputElement).checked" />以后同商户沿用</label>
-                  <button class="primary" type="button" :disabled="!merchantCategory[group.key]" @click="confirmMerchant(group.key)">确认 {{ group.count }} 笔</button>
+                  <label class="checkbox"><input type="checkbox" :disabled="merchantSaving[group.key]" :checked="merchantRemember[group.key] !== false" @change="merchantRemember[group.key] = ($event.target as HTMLInputElement).checked" />以后同商户沿用</label>
+                  <button class="primary" type="button" :disabled="!merchantCategory[group.key] || merchantSaving[group.key]" @click="confirmMerchant(group.key)">{{ merchantSaving[group.key] ? '正在保存…' : `确认 ${group.count} 笔` }}</button>
+                  <p v-if="merchantErrors[group.key]" role="alert">{{ merchantErrors[group.key] }}</p>
                 </div>
+                </TransitionGroup>
               </div>
               <div class="table-scroll">
                 <table>
@@ -1313,27 +1310,9 @@ function openDrillTransaction(tx: Transaction) {
                   </select></label
                 ><label>{{ ruleField === 'merchantKey' ? '商户名称' : '包含文字' }}<input v-model="ruleValue" placeholder="例如：早阳包子" /></label
                 ><label
-                  >交易性质<select v-model="ruleNature">
-                    <option
-                      v-for="n in [
-                        'expense',
-                        'income',
-                        'internal_transfer',
-                        'refund',
-                        'asset_purchase',
-                        'credit_card_payment',
-                        'fee_or_interest_expense',
-                        'unknown',
-                      ]"
-                      :key="n"
-                    >
-                      {{ n }}
-                    </option>
-                  </select></label
-                ><label
                   >类别<select v-model="ruleCategory">
                     <option value="">不设类别</option>
-                    <option v-for="c in store.ledger.categories.filter((item) => !item.archived && (ruleField !== 'merchantKey' || ['meals','drinks','snacks','ecommerce','transport','life','other'].includes(item.categoryId)))" :key="c.categoryId" :value="c.categoryId">
+                    <option v-for="c in categoryOptions" :key="c.categoryId" :value="c.categoryId">
                       {{ c.name }}
                     </option>
                   </select></label
@@ -1342,7 +1321,7 @@ function openDrillTransaction(tx: Transaction) {
               <p class="muted">预览：匹配 {{ rulePreview }} 笔未人工锁定记录。规则只在确认应用后重算。</p>
               <div class="button-row">
                 <button class="primary" type="button" @click="saveRule">保存规则</button
-                ><button class="ghost" type="button" @click="applyRulesAndNotify">应用全部规则</button>
+                ><button class="ghost" type="button" :disabled="ruleSaving" @click="applyRulesAndNotify">{{ ruleSaving ? '正在保存…' : '应用全部规则' }}</button>
               </div>
               <div class="table-scroll">
                 <table>
@@ -1358,7 +1337,7 @@ function openDrillTransaction(tx: Transaction) {
                   <tbody>
                     <tr v-for="r in store.ledger.rules" :key="r.ruleId">
                       <td>{{ r.field }} {{ r.operator }} {{ r.value }}</td>
-                      <td>{{ r.nature }}</td>
+                      <td>支出类别规则</td>
                       <td>{{ categoryName(r.categoryId, store.ledger.categories) }}</td>
                       <td>{{ r.priority }}</td>
                       <td>
@@ -1431,7 +1410,7 @@ function openDrillTransaction(tx: Transaction) {
                 <span>交易总数</span><strong>{{ store.ledger.transactions.length }}</strong>
               </div>
               <div class="quality-row">
-                <span>待确认性质</span><strong>{{ store.analytics.unknownCount }}</strong>
+                <span>支出待分类</span><strong>{{ store.analytics.pendingCount }}</strong>
               </div>
               <div class="quality-row">
                 <span>原工具或网站异常</span
@@ -1500,6 +1479,11 @@ function openDrillTransaction(tx: Transaction) {
                 </div>
               </div>
               <div class="setting-row">
+                <div><strong>本人姓名（私有配置）</strong><p>{{ store.ledger.settings.ownerName ? '已配置本人互转识别；输入新姓名后保存可替换。' : '尚未配置，当前统计未排除本人互转。请填写真实户名并明确保存。' }}</p></div>
+                <input v-model="ownerNameDraft" type="text" maxlength="80" placeholder="本人户名" :disabled="ownerNameSaving" />
+                <button type="button" :disabled="ownerNameSaving" @click="saveOwnerName">{{ ownerNameSaving ? '正在保存…' : '保存本人姓名' }}</button>
+              </div>
+              <div class="setting-row">
                 <div>
                   <strong>显示主题</strong>
                   <p>浅色 / 深色视觉主题</p>
@@ -1522,7 +1506,7 @@ function openDrillTransaction(tx: Transaction) {
                   <strong>默认币种</strong>
                   <p>不同币种不会自动合并</p>
                 </div>
-                <select v-model="store.ledger.settings.currency" @change="store.persist()">
+                <select v-model="store.ledger.settings.currency" @change="store.filter.currency = store.ledger.settings.currency; store.persist()">
                   <option>CNY</option>
                   <option>USD</option>
                   <option>HKD</option>
@@ -1594,30 +1578,8 @@ function openDrillTransaction(tx: Transaction) {
             </div>
           </div>
           <h3>人工确认</h3>
-          <label
-            >交易性质<select v-model="editNature">
-              <option
-                v-for="n in [
-                  'expense',
-                  'income',
-                  'internal_transfer',
-                  'refund',
-                  'asset_purchase',
-                  'asset_redemption',
-                  'investment_gain',
-                  'debt_inflow',
-                  'debt_principal_payment',
-                  'credit_card_payment',
-                  'fee_or_interest_expense',
-                  'adjustment',
-                  'unknown',
-                ]"
-                :key="n"
-              >
-                {{ n }}
-              </option>
-            </select></label
-          ><label
+          <p>方向：{{ drawerTx ? (deriveTransactionFacts(drawerTx, store.ledger.settings.ownerName).ownTransfer ? '本人互转' : moneyDecimal(drawerTx.amount).gt(0) ? '入账' : moneyDecimal(drawerTx.amount).lt(0) ? '出账' : '零金额') : '' }}</p>
+          <label v-if="drawerEligible"
             >分类<select v-model="editCategory">
               <option value="">未分类</option>
               <option v-for="c in categoryOptions" :key="c.categoryId" :value="c.categoryId">
@@ -1630,7 +1592,7 @@ function openDrillTransaction(tx: Transaction) {
               rows="3"
               placeholder="与银行原始备注分开保存"
             ></textarea></label
-          ><button class="primary wide" type="button" @click="saveTx">保存人工确认</button>
+          ><button class="primary wide" type="button" :disabled="txSaving" @click="saveTx">{{ txSaving ? '正在保存…' : '保存分类与备注' }}</button>
           <p v-if="editError" class="notice warning" role="alert">{{ editError }}</p>
           <div v-if="store.mode === 'local'" class="correction-box">
             <h3>更正原始事实</h3>

@@ -1,3 +1,4 @@
+import { deriveTransactionFacts } from './transactionFacts'
 import { addDays, daysBetween } from './dates'
 import { moneyDecimal } from './money'
 import Decimal from 'decimal.js'
@@ -72,21 +73,9 @@ export function transferCandidates(ledger: Ledger): TransferCandidate[] {
   return out.sort((a, b) => b.score - a.score)
 }
 export function internalTransferIds(ledger: Ledger): Set<string> {
-  const accounts = new Set(ledger.accounts.filter((account) => account.ownerType === 'self').map((account) => account.accountId))
-  const ownName = '余震宇'
-  const ownCounterparty = (value: string) => {
-    const name = value.normalize('NFKC').trim()
-    const withoutLabel = name.replace(/^(?:收款人|付款人|对手户名|对方户名|户名)\s*[:：]?\s*/, '')
-    if (withoutLabel === ownName) return true
-    if (!withoutLabel.startsWith(ownName)) return false
-    const suffix = withoutLabel.slice(ownName.length).trim()
-    return /^[(/·:：-]*\s*(?:(?:尾号|账号|卡号)\s*[:：]?)?\s*[0-9Xx*＊-]{4,30}\s*[)）]?$/.test(suffix)
-  }
-  return new Set(
-    ledger.transactions
-      .filter((tx) => accounts.has(tx.accountId) && ownCounterparty(tx.counterpartyName))
-      .map((tx) => tx.txId),
-  )
+  return new Set(ledger.transactions
+    .filter(tx => deriveTransactionFacts(tx, ledger.settings.ownerName).ownTransfer)
+    .map(tx => tx.txId))
 }
 export function refundCandidates(ledger: Ledger): RefundCandidate[] {
   const annotations = new Map(ledger.annotations.map((a) => [a.txId, a]))

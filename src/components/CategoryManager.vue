@@ -11,6 +11,17 @@ const name = ref(''),
 const parentOptions = computed(() =>
   store.ledger.categories.filter((c) => !c.archived && !c.parentId && c.kind === kind.value),
 )
+const saving = ref<Record<string, boolean>>({})
+async function saveAction(id: string, action: () => Promise<unknown>, input?: HTMLInputElement) {
+  if (saving.value[id]) return
+  saving.value[id] = true
+  try { await action(); message.value = '类别已保存' }
+  catch (error) { message.value = error instanceof Error ? error.message : '保存失败' }
+  finally {
+    saving.value[id] = false
+    if (input) input.value = store.ledger.categories.find(c => c.categoryId === id)?.name ?? ''
+  }
+}
 async function add() {
   try {
     await store.addCategory(name.value, kind.value, parent.value || null, color.value)
@@ -56,8 +67,8 @@ async function merge(id: string) {
         ><input
           :value="c.name"
           :aria-label="`重命名 ${c.name}`"
-          :disabled="c.archived"
-          @change="store.renameCategory(c.categoryId, ($event.target as HTMLInputElement).value)"
+          :disabled="c.archived || saving[c.categoryId]"
+          @change="saveAction(c.categoryId, () => store.renameCategory(c.categoryId, ($event.target as HTMLInputElement).value), $event.target as HTMLInputElement)"
         /><small>{{ c.archived ? '已归档' : c.kind }}</small
         ><select v-if="!c.archived" v-model="mergeTarget[c.categoryId]" :aria-label="`合并 ${c.name} 至`">
           <option value="">合并至…</option>
@@ -82,12 +93,12 @@ async function merge(id: string) {
         >
           合并</button
         ><button
-          v-if="!c.archived"
           class="text-button"
+          :disabled="saving[c.categoryId]"
           type="button"
-          @click="store.archiveCategory(c.categoryId)"
+          @click="saveAction(c.categoryId, () => store.archiveCategory(c.categoryId, !c.archived))"
         >
-          归档
+          {{ c.archived ? '恢复' : '归档' }}
         </button>
       </div>
     </div>

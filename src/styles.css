@@ -1854,3 +1854,7 @@ label textarea {
     margin-left: 0;
   }
 }
+
+.merchant-leave-active { transition: opacity 180ms ease, transform 180ms ease; }
+.merchant-leave-to { opacity: 0; transform: translateY(-6px); }
+@media (prefers-reduced-motion: reduce) { .merchant-leave-active { transition: none; } }

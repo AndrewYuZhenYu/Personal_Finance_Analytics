@@ -286,10 +286,10 @@ export async function commitCloudImport(
       })
   await accountsBatch.commit()
   const predictions = classifyMany(
-    [...context.transactions, ...rows.map((row) => row.tx!)],
+    rows.map((row) => row.tx!),
     [...context.accounts, ...preview.accounts],
-    context.rules,
-  ).slice(context.transactions.length)
+    context.rules, context.categories, context.settings.ownerName,
+  )
   const appearances = new Map<string, number>()
   const occurrences = rows.map((row) => {
     const fingerprint = row.tx!.fingerprint
@@ -382,6 +382,41 @@ export async function updateCloudAnnotation(uid: string, next: Annotation, expec
     if ((old.data()?.revision ?? 0) !== expectedRevision) throw new Error('分类版本冲突，请刷新云账本后重试')
     transaction.set(ref, next)
   })
+}
+export type AnnotationChange = { next: Annotation; expectedRevision: number }
+export type AnnotationBatchResult = { succeeded: string[]; conflicts: string[]; failed: string[]; errors: string[] }
+export async function updateCloudAnnotations(uid: string, changes: AnnotationChange[]): Promise<AnnotationBatchResult> {
+  const { db } = initFirebase()
+  const result: AnnotationBatchResult = { succeeded: [], conflicts: [], failed: [], errors: [] }
+  // Read every revision before any writes. Conflicting rows remain untouched.
+  for (let offset = 0; offset < changes.length; offset += 50) {
+    const chunk = changes.slice(offset, offset + 50)
+    try {
+      const outcome = await runTransaction(db, async transaction => {
+        const refs = chunk.map(change => doc(db, 'users', uid, 'annotations', change.next.txId))
+        const snapshots = await Promise.all(refs.map(ref => transaction.get(ref)))
+        const succeeded: string[] = [], conflicts: string[] = []
+        chunk.forEach((change, index) => {
+          if ((snapshots[index]!.data()?.revision ?? 0) !== change.expectedRevision) conflicts.push(change.next.txId)
+          else { transaction.set(refs[index]!, change.next); succeeded.push(change.next.txId) }
+        })
+        return { succeeded, conflicts }
+      })
+      result.succeeded.push(...outcome.succeeded)
+      result.conflicts.push(...outcome.conflicts)
+    } catch (error) {
+      // A transport failure may have committed. Re-read before reporting success or retrying.
+      for (const change of chunk) {
+        try {
+          const snapshot = await getDoc(doc(db, 'users', uid, 'annotations', change.next.txId))
+          if (snapshot.exists() && stable(snapshot.data()) === stable(change.next)) result.succeeded.push(change.next.txId)
+          else result.failed.push(change.next.txId)
+        } catch { result.failed.push(change.next.txId) }
+      }
+      result.errors.push(error instanceof Error ? error.message : '网络异常，请重连核对后重试')
+    }
+  }
+  return result
 }
 export async function removeCloudBatch(uid: string, batchId: string): Promise<void> {
   if (!navigator.onLine) throw new Error('云端批次删除需要在线连接')

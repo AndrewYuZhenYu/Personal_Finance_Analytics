@@ -1,3 +1,4 @@
+import { deriveTransactionFacts, effectiveExpenseCategory, needsExpenseCategory } from './transactionFacts'
 import Decimal from 'decimal.js'
 import { datesBetween, monthKey, weekKey, yearKey } from './dates'
 import { moneyDecimal } from './money'
@@ -32,7 +33,8 @@ const bucket = (key: string): Bucket => ({
   expenseCount: 0,
   covered: false,
 })
-export function selected(ledger: Ledger, filter: DateFilter): Joined[] {
+export function selected(ledger: Ledger, filter: DateFilter, local = false): Joined[] {
+  if (filter.from && filter.to && filter.from > filter.to) return []
   const annotations = new Map(ledger.annotations.map((a) => [a.txId, a]))
   return ledger.transactions
     .filter((tx) => {
@@ -41,19 +43,21 @@ export function selected(ledger: Ledger, filter: DateFilter): Joined[] {
         return false
       if (filter.currency && tx.currency !== filter.currency) return false
       if (filter.accountIds.length && !filter.accountIds.includes(tx.accountId)) return false
-      if (filter.nature && a?.nature !== filter.nature) return false
+      if (!local) return true
+      const facts = deriveTransactionFacts(tx, ledger.settings.ownerName)
+      if (filter.direction && (filter.direction === 'own' ? !facts.ownTransfer : facts.ownTransfer || facts.direction !== filter.direction)) return false
       if (
         filter.categoryId &&
         a?.categoryId !== filter.categoryId &&
         parentCategory(a?.categoryId ?? null, ledger.categories) !== filter.categoryId
       )
         return false
-      if (filter.merchant && tx.counterpartyName !== filter.merchant) return false
+      if (filter.merchant && (a?.merchantKey || tx.counterpartyName.trim()) !== filter.merchant) return false
       const query = filter.search.trim().toLowerCase()
       if (
         query &&
-        ![tx.summary, tx.counterpartyName, tx.reference, a?.userNote ?? ''].some((s) =>
-          s.toLowerCase().includes(query),
+        ![tx.summary, tx.counterpartyName, tx.sourceRemark, a?.merchantKey ?? '', tx.reference, a?.userNote ?? ''].some((s) =>
+          (s ?? '').toLowerCase().includes(query),
         )
       )
         return false
@@ -77,7 +81,9 @@ function isCovered(date: string, coverage: Coverage[], accountIds: string[], cur
 export function aggregate(ledger: Ledger, filter: DateFilter) {
   const rows = selected(ledger, filter)
   const transfers = internalTransferIds(ledger)
-  const flowRows = rows.filter(({ tx }) => !transfers.has(tx.txId))
+  const flowRows = rows.filter(({ tx }) => deriveTransactionFacts(tx, ledger.settings.ownerName).included)
+  const expenseRows = flowRows.filter(({ tx }) => moneyDecimal(tx.amount).lt(0))
+  const incomeRows = flowRows.filter(({ tx }) => moneyDecimal(tx.amount).gt(0))
   const daily = new Map<string, Bucket>(),
     monthly = new Map<string, Bucket>(),
     weekly = new Map<string, Bucket>(),
@@ -127,7 +133,7 @@ export function aggregate(ledger: Ledger, filter: DateFilter) {
       return b
     })
     for (const b of buckets) b.count++
-    if (transfers.has(tx.txId)) continue
+    if (!deriveTransactionFacts(tx, ledger.settings.ownerName).included) continue
     const account = accounts.get(tx.accountId)
     const bankKey = account?.bankName ?? '未知银行'
     for (const [key, map] of [
@@ -165,7 +171,7 @@ export function aggregate(ledger: Ledger, filter: DateFilter) {
         b.gross = b.gross.plus(abs)
         b.expenseCount++
       }
-      const sub = annotation?.categoryId ?? 'uncategorized',
+      const sub = effectiveExpenseCategory(tx, annotation, ledger.categories, ledger.settings.ownerName),
         parent = parentCategory(sub, ledger.categories)
       for (const [key, map] of [
         [sub, subcategories],
@@ -190,7 +196,7 @@ export function aggregate(ledger: Ledger, filter: DateFilter) {
     if (nature === 'unknown') {
       unknownCount++
     }
-    if (amount.lt(0) && (nature === 'unknown' || ((nature === 'expense' || nature === 'fee_or_interest_expense') && !annotation?.categoryId))) {
+    if (needsExpenseCategory(tx, annotation, ledger.categories, ledger.settings.ownerName)) {
       unknownOutflow = unknownOutflow.plus(abs)
       pendingCount++
     }
@@ -203,7 +209,6 @@ export function aggregate(ledger: Ledger, filter: DateFilter) {
     : ledger.accounts
         .filter(
           (a) =>
-            a.active &&
             (ledger.transactions.some((t) => t.accountId === a.accountId && t.currency === filter.currency) ||
               ledger.coverage.some((c) => c.accountId === a.accountId && c.currency === filter.currency)),
         )
@@ -256,7 +261,9 @@ export function aggregate(ledger: Ledger, filter: DateFilter) {
   return {
     rows,
     flowRows,
-    excludedTransferCount: rows.length - flowRows.length,
+    expenseRows,
+    incomeRows,
+    excludedTransferCount: transfers.size ? rows.filter(({ tx }) => transfers.has(tx.txId)).length : 0,
     inflow,
     outflow,
     netFlow: inflow.minus(outflow),

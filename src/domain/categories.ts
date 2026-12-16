@@ -1,3 +1,4 @@
+import { deriveTransactionFacts } from './transactionFacts'
 import { CATEGORIES, classifyBatch, merchantIdentity, type Classification, type ClassifierInput } from '../vendor/finance_classification/classifier.mjs'
 import { moneyDecimal } from './money'
 import type { Account, Annotation, Category, Rule, Transaction } from './types'
@@ -20,15 +21,9 @@ export function defaultCategories(): Category[] {
   ]
 }
 export function ensureSevenCategories(existing: Category[]): Category[] {
-  const defaults = defaultCategories()
-  const known = new Map(defaults.map((category) => [category.categoryId, category]))
-  const result = existing.map((category) => {
-    const canonical = known.get(category.categoryId)
-    if (canonical && category.kind === canonical.kind) return { ...category, name: canonical.name, color: canonical.color, archived: false }
-    return category.kind === 'expense' && !expenseIds.has(category.categoryId) ? { ...category, archived: true } : category
-  })
-  const ids = new Set(result.map((category) => category.categoryId))
-  for (const category of defaults) if (!ids.has(category.categoryId)) result.push(category)
+  const result = existing.map(category => ({ ...category }))
+  const ids = new Set(result.map(category => category.categoryId))
+  for (const category of defaultCategories()) if (!ids.has(category.categoryId)) result.push(category)
   return result
 }
 export function defaultRules(): Rule[] { return [] }
@@ -48,56 +43,36 @@ export function merchantKeyFor(tx: Transaction, accounts: Account[]): string | n
 export function normalizeMerchantRule(value: string): string | null {
   return merchantIdentity({ counterparty: value }).merchantKey
 }
-function toAnnotation(tx: Transaction, result: Classification, rules: Rule[]): Annotation {
-  const kind = result.kind
-  let nature: Annotation['nature'] = kind === 'expense' ? 'expense' : kind === 'income' ? 'income' :
-    kind === 'refund' ? 'refund' : kind === 'own_transfer' ? 'internal_transfer' :
-    kind === 'asset_movement' ? (moneyDecimal(tx.amount).lt(0) ? 'asset_purchase' : 'asset_redemption') :
-    kind === 'cash_movement' || kind === 'zero' ? 'adjustment' : 'unknown'
-  let categoryId = result.category && expenseIds.has(result.category) ? result.category : null
-  let status: Annotation['classificationStatus'] = result.needsReview ? 'pending' : 'rule'
-  let reason = result.evidence
-  let ruleId: string | null = null
-  let ruleVersion: number | null = null
-  if (result.rule === 'user_merchant' && result.merchantKey) {
-    const rule = rules.find((item) => item.enabled && item.field === 'merchantKey' && item.value === result.merchantKey && item.categoryId === categoryId)
-    ruleId = rule?.ruleId ?? null
-    ruleVersion = rule?.version ?? null
-  }
-  if (result.needsReview && ['unclassified_payment', 'unclassified_outflow'].includes(kind)) {
-    const legacy = rules.filter((rule) => rule.enabled && !rule.ruleId.startsWith('builtin-') && rule.field !== 'merchantKey' && rule.value.trim() &&
-      (rule.nature !== 'expense' || !rule.categoryId || expenseIds.has(rule.categoryId)))
-      .sort((a, b) => b.priority - a.priority || b.value.length - a.value.length)
-      .find((rule) => {
-        if (rule.field === 'merchantKey') return false
-        const value = tx[rule.field].trim().toLowerCase()
-        const target = rule.value.trim().toLowerCase()
-        return rule.operator === 'exact' ? value === target : value.includes(target)
-      })
-    if (legacy) {
-      nature = legacy.nature
-      categoryId = legacy.categoryId
-      status = 'rule'
-      reason = `用户已有规则「${legacy.value}」`
-      ruleId = legacy.ruleId
-      ruleVersion = legacy.version
-    }
-  }
-  return {
-    txId: tx.txId, nature, categoryId, userNote: '', tags: [], classificationStatus: status,
-    confidenceTier: result.needsReview && status === 'pending' ? '未确认' : result.confidence === 'high' ? '高' : '中',
-    reason, ruleId, ruleVersion, manualLocked: false, revision: 1,
-    updatedAt: new Date().toISOString(), merchantKey: result.merchantKey && result.merchantKey.length <= 200 ? result.merchantKey : null,
-    merchantEvidence: result.merchantEvidence, suggestedCategoryId: result.suggestedCategory,
-  }
+export function matchesExpenseRule(tx: Transaction, rule: Pick<Rule, 'field' | 'operator' | 'value'>, accounts: Account[], ownerName = ''): boolean {
+  const facts = deriveTransactionFacts(tx, ownerName)
+  if (!facts.included || facts.direction !== 'outflow' || !rule.value.trim()) return false
+  const text = rule.field === 'merchantKey' ? merchantKeyFor(tx, accounts) ?? '' : tx[rule.field]
+  const target = rule.field === 'merchantKey' ? normalizeMerchantRule(rule.value) ?? '' : rule.value.trim()
+  if (!target) return false
+  return rule.operator === 'exact' ? text.trim().toLowerCase() === target.toLowerCase() : text.toLowerCase().includes(target.toLowerCase())
 }
-export function classifyMany(transactions: Transaction[], accounts: Account[], rules: Rule[]): Annotation[] {
-  const config = {
-    merchantRules: rules.filter((rule) => rule.enabled && rule.field === 'merchantKey' && rule.categoryId && expenseIds.has(rule.categoryId))
-      .map((rule) => ({ merchant: rule.value, category: rule.categoryId! })),
-  }
-  const results = classifyBatch(transactions.map((tx) => toInput(tx, accounts)), config)
-  return transactions.map((tx, index) => toAnnotation(tx, results[index], rules))
+export function classifyMany(transactions: Transaction[], accounts: Account[], rules: Rule[], dictionary = defaultCategories(), ownerName = ''): Annotation[] {
+  const valid = new Set(dictionary.filter(c => c.kind === 'expense' && !c.archived).map(c => c.categoryId))
+  const userRules = rules.filter(rule => rule.enabled && rule.categoryId && valid.has(rule.categoryId))
+    .sort((a, b) => b.priority - a.priority || a.ruleId.localeCompare(b.ruleId))
+  // Each transaction is classified independently; vendor pairing never controls eligibility.
+  return transactions.map(tx => {
+    const facts = deriveTransactionFacts(tx, ownerName)
+    const result: Classification = classifyBatch([toInput(tx, accounts)], { merchantRules: [] })[0]
+    const eligible = facts.included && facts.direction === 'outflow'
+    const rule = eligible ? userRules.find(rule => matchesExpenseRule(tx, rule, accounts, ownerName)) : undefined
+    const categoryId = eligible ? rule?.categoryId ?? (result.category && valid.has(result.category) && expenseIds.has(result.category) ? result.category : null) : null
+    const conflict = !!rule && userRules.some(other => other.ruleId !== rule.ruleId && other.priority === rule.priority && other.categoryId !== rule.categoryId && matchesExpenseRule(tx, other, accounts, ownerName))
+    return {
+      txId: tx.txId, nature: facts.ownTransfer ? 'internal_transfer' : facts.direction === 'inflow' ? 'income' : facts.direction === 'outflow' ? 'expense' : 'adjustment',
+      categoryId: conflict ? null : categoryId, userNote: '', tags: [], classificationStatus: conflict ? 'conflict' : categoryId ? 'rule' : 'pending',
+      confidenceTier: categoryId && !conflict ? '高' : '未确认',
+      reason: conflict ? '同优先级规则类别冲突，请人工选择' : rule ? `用户规则「${rule.value}」` : result.evidence,
+      ruleId: rule?.ruleId ?? null, ruleVersion: rule?.version ?? null, manualLocked: false, revision: 1,
+      updatedAt: new Date().toISOString(), merchantKey: result.merchantKey && result.merchantKey.length <= 200 ? result.merchantKey : null,
+      merchantEvidence: result.merchantEvidence, suggestedCategoryId: result.suggestedCategory && valid.has(result.suggestedCategory) ? result.suggestedCategory : null,
+    }
+  })
 }
 export function classify(tx: Transaction, rules: Rule[], accounts: Account[] = []): Annotation {
   return classifyMany([tx], accounts, rules)[0]
@@ -107,5 +82,5 @@ export function categoryName(id: string | null, categories: Category[]): string 
 }
 export function parentCategory(id: string | null, categories: Category[]): string {
   const item = categories.find((category) => category.categoryId === id)
-  return item?.parentId ?? id ?? 'pending'
+  return item?.parentId ?? id ?? 'uncategorized'
 }

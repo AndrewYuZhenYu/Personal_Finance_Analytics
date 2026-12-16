@@ -133,6 +133,7 @@ export type Correction = {
   at: string
 }
 export type Settings = {
+  ownerName?: string
   theme: 'light' | 'dark'
   privacy: boolean
   currency: string
@@ -153,6 +154,7 @@ export type Ledger = {
   settings: Settings
 }
 export type DateFilter = {
+  direction?: '' | 'inflow' | 'outflow' | 'own' | 'zero'
   from: string
   to: string
   accountIds: string[]

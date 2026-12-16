@@ -1,3 +1,4 @@
+import { effectiveExpenseCategory } from '../domain/transactionFacts'
 import type { EChartsOption } from 'echarts'
 import Decimal from 'decimal.js'
 import type { Analytics, Bucket } from '../domain/analytics'
@@ -221,12 +222,11 @@ function balanceRows(ledger: Ledger, filter: DateFilter): Analytics['rows'] {
 function monthlyCategory(analytics: Analytics, ledger: Ledger, percent: boolean, line = false): ChartView {
   const months = analytics.monthly.map((x) => x.key)
   const byCategory = new Map<string, Map<string, Decimal>>()
-  for (const { tx, annotation } of analytics.flowRows)
+  for (const { tx, annotation } of analytics.expenseRows)
     if (moneyDecimal(tx.amount).lt(0)) {
       const parent =
-        ledger.categories.find((c) => c.categoryId === annotation?.categoryId)?.parentId ??
-        annotation?.categoryId ??
-        'uncategorized'
+        ledger.categories.find((c) => c.categoryId === effectiveExpenseCategory(tx, annotation, ledger.categories, ledger.settings.ownerName))?.parentId ??
+        effectiveExpenseCategory(tx, annotation, ledger.categories, ledger.settings.ownerName)
       const month = monthKey(tx.bookingDate)
       let values = byCategory.get(parent)
       if (!values) {
@@ -884,9 +884,11 @@ export function chartDataset(
     }
     case 'C48': {
       const counts = new Map<string, number>()
-      for (const { annotation } of analytics.rows) {
+      for (const { tx, annotation } of analytics.expenseRows) {
         const key =
-          annotation?.classificationStatus === 'manual'
+          effectiveExpenseCategory(tx, annotation, ledger.categories, ledger.settings.ownerName) === 'uncategorized'
+            ? '待分类'
+            : annotation?.classificationStatus === 'manual'
             ? '人工确认'
             : annotation?.classificationStatus === 'rule'
               ? '规则建议'

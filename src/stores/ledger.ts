@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { classifyMany, merchantKeyFor, normalizeMerchantRule } from '../domain/categories'
-import { localToday, addDays } from '../domain/dates'
+import { deriveTransactionFacts, needsExpenseCategory } from '../domain/transactionFacts'
 import { aggregate } from '../domain/analytics'
 import {
   SCHEMA_VERSION,
@@ -32,10 +32,9 @@ export const useLedgerStore = defineStore('ledger', () => {
   const ledger = ref<Ledger>(import.meta.env.PROD ? emptyLedger() : demoLedger())
   const busy = ref(false)
   const error = ref('')
-  const today = localToday()
   const filter = ref<DateFilter>({
-    from: addDays(today, -89),
-    to: today,
+    from: '',
+    to: '',
     accountIds: [],
     currency: 'CNY',
     nature: '',
@@ -43,8 +42,13 @@ export const useLedgerStore = defineStore('ledger', () => {
     merchant: '',
     search: '',
   })
+  let session = 0
+  const annotationTasks = new Set<string>()
+  let deferredAnnotations: Annotation[] | null = null
   const analytics = computed(() => aggregate(ledger.value, filter.value))
   async function switchMode(next: 'guest' | 'demo' | 'local') {
+    session++
+    deferredAnnotations = null
     busy.value = true
     error.value = ''
     try {
@@ -65,6 +69,8 @@ export const useLedgerStore = defineStore('ledger', () => {
   }
   async function enterCloud(uid: string, next: Ledger) {
     const { watchCloud } = await import('../repositories/cloud')
+    session++
+    deferredAnnotations = null
     cloudStop?.()
     cloudUid.value = uid
     ledger.value = next
@@ -78,6 +84,7 @@ export const useLedgerStore = defineStore('ledger', () => {
       uid,
       (patch, status) => {
         if (mode.value !== 'cloud' || cloudUid.value !== uid) return
+        if (patch.annotations && annotationTasks.size) { deferredAnnotations = patch.annotations; patch = { ...patch }; delete patch.annotations }
         if (patch.transactions) allTransactions = patch.transactions
         if (patch.batches) allBatches = patch.batches
         const complete = new Set(allBatches.filter((b) => b.status === 'complete').map((b) => b.batchId))
@@ -156,7 +163,7 @@ export const useLedgerStore = defineStore('ledger', () => {
       tx.batchIds = [batchId]
       next.transactions.push(tx)
     }
-    next.annotations.push(...classifyMany(next.transactions, next.accounts, next.rules).slice(-selected.length))
+    next.annotations.push(...classifyMany(selected.map(row => row.tx!), next.accounts, next.rules, next.categories, next.settings.ownerName))
     next.batches.push({
       batchId,
       fileHash: preview.fileHash,
@@ -175,97 +182,128 @@ export const useLedgerStore = defineStore('ledger', () => {
     txId: string,
     patch: { nature?: Nature; categoryId?: string | null; userNote?: string; tags?: string[] },
   ) {
-    const old = ledger.value.annotations.find((a) => a.txId === txId)
-    if (!old) return
-    const next = {
-      ...old,
-      ...patch,
-      manualLocked: true,
-      classificationStatus: 'manual' as const,
-      confidenceTier: '人工' as const,
-      reason: '用户手工确认',
-      revision: old.revision + 1,
-      updatedAt: new Date().toISOString(),
+    if (annotationTasks.has(txId)) throw new Error('该交易正在保存，请稍后重试')
+    const tx = ledger.value.transactions.find(tx => tx.txId === txId)
+    if (!tx) throw new Error('交易不存在')
+    const old = ledger.value.annotations.find(a => a.txId === txId)
+    const base = old ?? classifyMany([tx], ledger.value.accounts, ledger.value.rules, ledger.value.categories, ledger.value.settings.ownerName)[0]!
+    const classifying = Object.hasOwn(patch, 'categoryId') && patch.categoryId !== base.categoryId
+    if (classifying && patch.categoryId) validateExpenseCategory(patch.categoryId)
+    const facts = deriveTransactionFacts(tx, ledger.value.settings.ownerName)
+    if (classifying && (!facts.included || facts.direction !== 'outflow')) throw new Error('仅非本人负数交易可设置支出类别')
+    const next: Annotation = {
+      ...base, ...patch,
+      nature: facts.ownTransfer ? 'internal_transfer' : facts.direction === 'inflow' ? 'income' : facts.direction === 'outflow' ? 'expense' : 'adjustment',
+      ...(classifying ? { manualLocked: true, classificationStatus: 'manual', confidenceTier: '人工', reason: '用户手工确认' } as const : {}),
+      revision: (old?.revision ?? 0) + 1, updatedAt: new Date().toISOString(),
     }
-    if (mode.value === 'cloud') {
-      const { updateCloudAnnotation } = await import('../repositories/cloud')
-      await updateCloudAnnotation(cloudUid.value, next, old.revision)
-    }
-    Object.assign(old, next)
-    await persist()
+    const result = await saveAnnotationChanges([{ next, expectedRevision: old?.revision ?? 0 }])
+    if (!result.succeeded.length) throw new Error(result.conflicts.length ? '分类版本冲突，请核对最新记录后重试' : result.errors.join('；') || '保存失败')
   }
-  async function bulkClassify(ids: string[], nature: Nature, categoryId: string | null) {
-    for (const id of ids) await updateAnnotation(id, { nature, categoryId })
+  function validateExpenseCategory(id: string) {
+    if (!ledger.value.categories.some(c => c.categoryId === id && c.kind === 'expense' && !c.archived)) throw new Error('请选择有效且未归档的支出类别')
+  }
+  async function saveAnnotationChanges(changes: { next: Annotation; expectedRevision: number }[]) {
+    const currentSession = session, currentLedger = ledger.value, uid = cloudUid.value
+    if (changes.some(c => annotationTasks.has(c.next.txId))) throw new Error('目标交易正在处理中')
+    for (const c of changes) annotationTasks.add(c.next.txId)
+    try {
+      let result = { succeeded: changes.map(c => c.next.txId), conflicts: [] as string[], failed: [] as string[], errors: [] as string[] }
+      if (mode.value === 'cloud') {
+        const { updateCloudAnnotations } = await import('../repositories/cloud')
+        result = await updateCloudAnnotations(uid, changes)
+      }
+      if (session !== currentSession || ledger.value !== currentLedger) throw new Error('账本已切换，操作结果请回原账本核对')
+      const succeeded = new Set(result.succeeded)
+      const updates = new Map(changes.filter(c => succeeded.has(c.next.txId)).map(c => [c.next.txId, c.next]))
+      const before = ledger.value.annotations
+      const source = deferredAnnotations ?? before
+      const merged = new Map(source.map(a => [a.txId, a]))
+      for (const a of before) if ((merged.get(a.txId)?.revision ?? 0) < a.revision) merged.set(a.txId, a)
+      for (const [id, next] of updates) if ((merged.get(id)?.revision ?? 0) <= next.revision) merged.set(id, next)
+      ledger.value.annotations = [...merged.values()]
+      if (mode.value === 'local') {
+        try { await persist() } catch (error) { ledger.value.annotations = before; throw error }
+      }
+      return result
+    } finally {
+      for (const c of changes) annotationTasks.delete(c.next.txId)
+      if (session === currentSession && !annotationTasks.size) deferredAnnotations = null
+    }
+  }
+  async function applyCategoryBatch(ids: string[], categoryId: string) {
+    validateExpenseCategory(categoryId)
+    const annotations = new Map(ledger.value.annotations.map(a => [a.txId, a]))
+    const targets = new Set(ids), changes: { next: Annotation; expectedRevision: number }[] = [], skipped: string[] = []
+    for (const tx of ledger.value.transactions) {
+      if (!targets.delete(tx.txId)) continue
+      const facts = deriveTransactionFacts(tx, ledger.value.settings.ownerName)
+      if (!facts.included || facts.direction !== 'outflow') { skipped.push(tx.txId); continue }
+      const old = annotations.get(tx.txId)
+      const base = old ?? classifyMany([tx], ledger.value.accounts, [], ledger.value.categories, ledger.value.settings.ownerName)[0]!
+      changes.push({ next: { ...base, nature: 'expense', categoryId, manualLocked: true, classificationStatus: 'manual', confidenceTier: '人工', reason: '用户批量确认', revision: (old?.revision ?? 0) + 1, updatedAt: new Date().toISOString() }, expectedRevision: old?.revision ?? 0 })
+    }
+    return { ...await saveAnnotationChanges(changes), skipped: [...skipped, ...targets] }
+  }
+  async function bulkClassify(ids: string[], _nature: Nature, categoryId: string | null) {
+    if (!categoryId) throw new Error('请选择支出类别')
+    return applyCategoryBatch(ids, categoryId)
   }
   async function addRule(rule: Omit<Rule, 'ruleId' | 'version' | 'createdAt' | 'updatedAt'>) {
     const at = new Date().toISOString()
-    if (rule.field === 'merchantKey' && (rule.nature !== 'expense' || !rule.categoryId || !['meals','drinks','snacks','ecommerce','transport','life','other'].includes(rule.categoryId)))
-      throw new Error('标准化商户规则必须选择七类支出中的一类')
+    if (!rule.categoryId) throw new Error('请选择支出类别')
+    validateExpenseCategory(rule.categoryId)
     const value = rule.field === 'merchantKey' ? normalizeMerchantRule(rule.value) : rule.value.trim()
     if (!value) throw new Error('需要可辨认的商户名称，不能只用支付机构名称建立规则')
+    const previous = ledger.value.rules.find(item => item.field === rule.field && item.operator === (rule.field === 'merchantKey' ? 'exact' : rule.operator) && item.value.toLowerCase() === value.toLowerCase())
     const next: Rule = {
       ...rule,
+      nature: 'expense',
       operator: rule.field === 'merchantKey' ? 'exact' : rule.operator,
       value,
-      ruleId: crypto.randomUUID(),
-      version: 1,
+      ruleId: previous?.ruleId ?? crypto.randomUUID(),
+      version: (previous?.version ?? 0) + 1,
       createdAt: at,
       updatedAt: at,
     }
-    ledger.value.rules.push(next)
+    ledger.value.rules = [...ledger.value.rules.filter(item => item.ruleId !== next.ruleId), next]
     try { await persist() } catch (error) {
       ledger.value.rules = ledger.value.rules.filter((item) => item.ruleId !== next.ruleId)
+      if (previous) ledger.value.rules.push(previous)
       throw error
     }
   }
   async function applyRules() {
-    const predictions = classifyMany(ledger.value.transactions, ledger.value.accounts, ledger.value.rules)
+    const predictions = classifyMany(ledger.value.transactions, ledger.value.accounts, ledger.value.rules, ledger.value.categories, ledger.value.settings.ownerName)
+    const annotations = new Map(ledger.value.annotations.map(a => [a.txId, a]))
+    const changes: { next: Annotation; expectedRevision: number }[] = []
     for (const [index, tx] of ledger.value.transactions.entries()) {
-      const a = ledger.value.annotations.find((x) => x.txId === tx.txId)
-      if (a?.manualLocked) continue
-      const result: Annotation = {
-        ...predictions[index],
-        userNote: a?.userNote ?? '',
-        tags: a?.tags ?? [],
-        revision: (a?.revision ?? 0) + 1,
-      }
-      if (a && ['nature','categoryId','classificationStatus','reason','merchantKey','suggestedCategoryId'].every(
-        (key) => a[key as keyof Annotation] === result[key as keyof Annotation],
-      )) continue
-      if (a) {
-        if (mode.value === 'cloud') {
-          const { updateCloudAnnotation } = await import('../repositories/cloud')
-          await updateCloudAnnotation(cloudUid.value, result, a.revision)
-        }
-        Object.assign(a, result)
-      } else {
-        if (mode.value === 'cloud') {
-          const { updateCloudAnnotation } = await import('../repositories/cloud')
-          await updateCloudAnnotation(cloudUid.value, result, 0)
-        }
-        ledger.value.annotations.push(result)
-      }
+      const a = annotations.get(tx.txId), facts = deriveTransactionFacts(tx, ledger.value.settings.ownerName)
+      if (a?.manualLocked || !facts.included || facts.direction !== 'outflow') continue
+      const result: Annotation = { ...predictions[index]!, userNote: a?.userNote ?? '', tags: a?.tags ?? [], revision: (a?.revision ?? 0) + 1 }
+      if (a && Object.keys(result).filter(key => !['updatedAt', 'revision'].includes(key)).every(key => JSON.stringify(a[key as keyof Annotation]) === JSON.stringify(result[key as keyof Annotation]))) continue
+      changes.push({ next: result, expectedRevision: a?.revision ?? 0 })
     }
-    await persist()
+    return saveAnnotationChanges(changes)
   }
   async function confirmMerchantGroup(merchantKey: string, categoryId: string, remember: boolean, ids: string[]) {
-    if (!['meals','drinks','snacks','ecommerce','transport','life','other'].includes(categoryId))
-      throw new Error('请选择七类支出中的一类')
+    validateExpenseCategory(categoryId)
     const selectedIds = new Set(ids)
     const rows = ledger.value.transactions.filter((tx) =>
       selectedIds.has(tx.txId) &&
-      moneyDecimal(tx.amount).lt(0) &&
-      (ledger.value.annotations.find((item) => item.txId === tx.txId)?.merchantKey ?? merchantKeyFor(tx, ledger.value.accounts)) === merchantKey &&
-      ['unknown','expense','fee_or_interest_expense'].includes(ledger.value.annotations.find((item) => item.txId === tx.txId)?.nature ?? 'unknown') &&
-      !ledger.value.annotations.find((item) => item.txId === tx.txId)?.categoryId &&
-      !ledger.value.annotations.find((item) => item.txId === tx.txId)?.manualLocked,
+      needsExpenseCategory(tx, ledger.value.annotations.find(item => item.txId === tx.txId), ledger.value.categories, ledger.value.settings.ownerName) &&
+      (ledger.value.annotations.find((item) => item.txId === tx.txId)?.merchantKey ?? merchantKeyFor(tx, ledger.value.accounts)) === merchantKey,
     )
     if (!merchantKey || !rows.length) throw new Error('没有可批量确认的同商户交易')
-    if (remember && !ledger.value.rules.some((rule) => rule.enabled && rule.field === 'merchantKey' && rule.value === merchantKey && rule.categoryId === categoryId))
-      await addRule({ enabled: true, priority: 80, field: 'merchantKey', operator: 'exact', value: merchantKey, nature: 'expense', categoryId })
-    for (const tx of rows) await updateAnnotation(tx.txId, { nature: 'expense', categoryId })
-    return rows.length
+    const result = await applyCategoryBatch(rows.map(tx => tx.txId), categoryId)
+    let ruleSaved = false, ruleError = ''
+    if (remember && result.succeeded.length) {
+      try { await addRule({ enabled: true, priority: 80, field: 'merchantKey', operator: 'exact', value: merchantKey, nature: 'expense', categoryId }); ruleSaved = true }
+      catch (error) { ruleError = error instanceof Error ? error.message : '规则保存失败' }
+    }
+    return { ...result, ruleSaved, ruleError }
   }
+
   async function addLink(type: Link['type'], ids: string[]) {
     if (ids.length !== 2) throw new Error('本版每次只能确认两笔关联')
     const txs = ids.map((id) => ledger.value.transactions.find((t) => t.txId === id))
@@ -301,11 +339,7 @@ export const useLedgerStore = defineStore('ledger', () => {
       createdAt: new Date().toISOString(),
       previous,
     })
-    if (type === 'transfer') {
-      for (const id of ids) await updateAnnotation(id, { nature: 'internal_transfer', categoryId: null })
-    }
-    if (type === 'refund')
-      await updateAnnotation(second.txId, { nature: 'refund', categoryId: previous[0].categoryId })
+    // Auxiliary links do not change direction or expense classification.
     await persist()
   }
   async function removeLink(id: string) {
@@ -313,8 +347,7 @@ export const useLedgerStore = defineStore('ledger', () => {
     if (!link) return
     link.status = 'removed'
     link.revision++
-    for (const old of link.previous ?? [])
-      await updateAnnotation(old.txId, { nature: old.nature, categoryId: old.categoryId })
+    // Removing an auxiliary link leaves existing manual annotations intact.
     await persist()
   }
   async function correctTransaction(
@@ -359,38 +392,33 @@ export const useLedgerStore = defineStore('ledger', () => {
     })
     await persist()
   }
+  function validateCategoryName(name: string, kind: 'expense' | 'income', parentId: string | null, except = '') {
+    const trimmed = name.trim()
+    if (!trimmed || trimmed.length > 80) throw new Error('类别名称需要1至80字')
+    if (ledger.value.categories.some(c => c.categoryId !== except && c.kind === kind && c.parentId === parentId && c.name.trim() === trimmed)) throw new Error('同级已有同名类别')
+    return trimmed
+  }
   async function renameCategory(id: string, name: string) {
-    const category = ledger.value.categories.find((c) => c.categoryId === id)
-    if (category && name.trim()) {
-      category.name = name.trim()
-      await persist()
-    }
+    const category = ledger.value.categories.find(c => c.categoryId === id)
+    if (!category) throw new Error('类别不存在')
+    const nextName = validateCategoryName(name, category.kind, category.parentId, id), before = category.name
+    category.name = nextName
+    try { await persist() } catch (error) { category.name = before; throw error }
   }
-  async function addCategory(
-    name: string,
-    kind: 'expense' | 'income',
-    parentId: string | null,
-    color: string,
-  ) {
-    if (!name.trim()) throw new Error('类别名称不能为空')
-    if (parentId && !ledger.value.categories.some((c) => c.categoryId === parentId && c.kind === kind))
-      throw new Error('父类别不存在')
-    ledger.value.categories.push({
-      categoryId: `custom-${crypto.randomUUID()}`,
-      parentId,
-      name: name.trim(),
-      color,
-      kind,
-      order: ledger.value.categories.length,
-      archived: false,
-    })
-    await persist()
+  async function addCategory(name: string, kind: 'expense' | 'income', parentId: string | null, color: string) {
+    const normalized = validateCategoryName(name, kind, parentId)
+    if (parentId && !ledger.value.categories.some(c => c.categoryId === parentId && c.kind === kind && !c.archived)) throw new Error('父类别不存在或已归档')
+    const categoryId = `custom-${crypto.randomUUID()}`
+    ledger.value.categories.push({ categoryId, parentId, name: normalized, color, kind, order: ledger.value.categories.length, archived: false })
+    try { await persist() } catch (error) { ledger.value.categories = ledger.value.categories.filter(c => c.categoryId !== categoryId); throw error }
+    return categoryId
   }
-  async function archiveCategory(id: string) {
-    const category = ledger.value.categories.find((c) => c.categoryId === id)
-    if (!category) return
-    category.archived = true
-    await persist()
+  async function archiveCategory(id: string, archived = true) {
+    const category = ledger.value.categories.find(c => c.categoryId === id)
+    if (!category) throw new Error('类别不存在')
+    const before = category.archived
+    category.archived = archived
+    try { await persist() } catch (error) { category.archived = before; throw error }
   }
   async function mergeCategory(sourceId: string, targetId: string) {
     if (sourceId === targetId) throw new Error('不能合并到自身')
@@ -454,6 +482,7 @@ export const useLedgerStore = defineStore('ledger', () => {
     commitImport,
     updateAnnotation,
     bulkClassify,
+    applyCategoryBatch,
     addRule,
     applyRules,
     confirmMerchantGroup,
