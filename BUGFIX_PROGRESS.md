@@ -85,3 +85,10 @@
 已执行：`npm run typecheck`、`npm run lint`、`git diff --check` 均通过；ESLint仅排除原样vendor。六个PDF核心blob SHA与整改文档完全一致。
 
 按用户文档未执行：自动化测试、全量构建、浏览器测试、性能跑分；未访问真实Firebase/原519笔Excel。因此真实云端事务、WASM资源部署、跨设备同步、数值基准、滚动/动画/焦点与逐入口隐私仍是用户手工验收项，不能标成已实测通过。
+
+## 图表空白回归修复（2026-12-16）
+
+- 用户反馈：上一轮修改后图表区域空白。
+- 已定位的代码错误：ChartCard.vue 在 echarts.init() 后、首次 setOption() 前读取 getOption().dataZoom；当前安装的 ECharts 实现返回 this._model && this._model.getOption()，未建立模型时为空，直接访问属性会阻断首次绘图。此回归由此前缩放状态保存改动引入。
+- 修复：缩放捕获放到重建实例之前，并统一通过可空的 captureZoom() 读取；离屏释放和主题重建共用安全读取。保留懒加载及缩放功能，缺 IntersectionObserver 时直接绘图。setOption 失败显示错误和重试入口，不再静默空白。
+- 验证：静态类型检查、该组件ESLint、git diff --check通过。按原约束未运行浏览器测试/自动化测试/全量构建；未声称线上画面已实测恢复。此次不涉及数据、Firestore Rules或重新导入。

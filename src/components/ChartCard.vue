@@ -30,6 +30,7 @@ let instance: echarts.ECharts | null = null
 let observer: ResizeObserver | null = null
 let visibleObserver: IntersectionObserver | null = null
 const visible = ref(false)
+const renderError = ref('')
 let zoomState: unknown = null
 let instanceTheme: 'light' | 'dark' | null = null
 const darkColors: Record<string, string> = {
@@ -109,6 +110,11 @@ function resetZoom() {
   instance?.dispatchAction({ type: 'dataZoom', start: 0, end: 100 })
   render()
 }
+function captureZoom() {
+  // getOption() has no model until the first successful setOption().
+  const current = instance?.getOption() as { dataZoom?: unknown } | undefined
+  if (current?.dataZoom) zoomState = current.dataZoom
+}
 function render() {
   if (!visible.value && !full.value) return
   if (!element.value || !data.value.option || props.privacy) {
@@ -119,9 +125,11 @@ function render() {
   }
   const theme = props.ledger.settings.theme
   if (instance && instanceTheme !== theme) {
+    captureZoom()
     instance.dispose()
     instance = null
   }
+  captureZoom()
   if (!instance) {
     instance = echarts.init(element.value, undefined, { renderer: 'canvas' })
     instanceTheme = theme
@@ -132,10 +140,18 @@ function render() {
       emit('point', { chartId: props.id, label, seriesName: p.seriesName, seriesId: String((p as unknown as { seriesId?: string }).seriesId ?? ''), dataIndex: p.dataIndex, key: datum?.id ?? data.value.rows[p.dataIndex]?.key, value: typeof p.value === 'number' ? p.value : value ? Number(value.at(-1)) : undefined })
     })
   }
-  if (instance) zoomState = (instance.getOption() as { dataZoom?: unknown }).dataZoom ?? zoomState
   const option = interactiveOption(data.value.option)
   if (zoomState) option.dataZoom = zoomState as echarts.EChartsOption['dataZoom']
-  instance.setOption(theme === 'dark' ? darkOption(option) : option, { notMerge: true })
+  try {
+    instance.setOption(theme === 'dark' ? darkOption(option) : option, { notMerge: true })
+    renderError.value = ''
+  } catch {
+    renderError.value = '图表绘制失败，可重试或打开数据表查看。'
+    instance.dispose()
+    instance = null
+    instanceTheme = null
+    return
+  }
   nextTick(() => instance?.resize())
 }
 watch(
@@ -147,10 +163,26 @@ watch(
 )
 onMounted(() => {
   if (element.value) {
-    visibleObserver = new IntersectionObserver(entries => { visible.value = entries.some(entry => entry.isIntersecting); if (visible.value) render(); else if (instance && !full.value) { zoomState = (instance.getOption() as {dataZoom?:unknown}).dataZoom ?? zoomState; instance.dispose(); instance = null; instanceTheme = null } }, { rootMargin: '200px' })
-    visibleObserver.observe(element.value)
-    observer = new ResizeObserver(() => instance?.resize())
-    observer.observe(element.value)
+    if (typeof IntersectionObserver !== 'undefined') {
+      visibleObserver = new IntersectionObserver(entries => {
+        visible.value = entries.some(entry => entry.isIntersecting)
+        if (visible.value) render()
+        else if (instance && !full.value) {
+          captureZoom()
+          instance.dispose()
+          instance = null
+          instanceTheme = null
+        }
+      }, { rootMargin: '200px' })
+      visibleObserver.observe(element.value)
+    } else {
+      visible.value = true
+      render()
+    }
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(() => instance?.resize())
+      observer.observe(element.value)
+    }
   }
 })
 onBeforeUnmount(() => {
@@ -226,6 +258,9 @@ function exportCsv() {
     </header>
     <div v-if="privacy" class="chart-placeholder">隐私模式已隐藏图表金额和明细</div>
     <div v-else-if="!data.option" class="chart-placeholder">{{ data.reason }}<slot name="empty" /></div>
+    <p v-if="renderError && !privacy && data.option" class="notice warning" role="alert">
+      {{ renderError }} <button type="button" @click="render">重试绘图</button>
+    </p>
     <div
       v-show="!privacy && data.option"
       ref="element"
