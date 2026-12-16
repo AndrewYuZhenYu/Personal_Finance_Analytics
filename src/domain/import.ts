@@ -103,13 +103,7 @@ export function accountIdFor(bank: string, key: string, accounts: Account[]): st
   )
   if (exact.length === 1) return exact[0].accountId
   if (exact.length > 1 || source.length < 4) return null
-  const suffix = source.slice(-4)
-  const bySuffix = sameBank.filter((account) =>
-    account.sourceAccountKeys.some((value) =>
-      normalizeText(value).replace(/[\s*＊·-]/g, '').toUpperCase().endsWith(suffix),
-    ),
-  )
-  return bySuffix.length === 1 ? bySuffix[0].accountId : null
+  return null
 }
 export function transactionFingerprint(tx: Transaction): string {
   const norm = (s: string) => s.normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase()
@@ -189,23 +183,25 @@ export function parseWorkbook(
   for (const field of ['记账日期', '交易金额'] as Field[])
     if (!found.has(field)) warnings.push(`缺少必要列「${field}」`)
   if (sheet.rowCount > 50001) throw new Error('工作表超过 50,000 行限制')
-  const accounts = [...ledger.accounts]
-  const rows: PreviewRow[] = []
-  const bindings: ImportPreview['bindings'] = []
-  const date1904 = Boolean((workbook.properties as { date1904?: boolean }).date1904)
+  const records: StandardRecord[] = []
   for (let n = 2; n <= sheet.rowCount; n++) {
-    if (n % 500 === 0) onProgress?.(n - 1, sheet.rowCount - 1)
-    const excelRow = sheet.getRow(n)
-    if (!excelRow.hasValues) continue
-    const original: Record<string, unknown> = {}
-    for (let col = 1; col <= Math.min(header.cellCount, 100); col++) {
-      const name = normalizeText(cellValue(header.getCell(col))) || `列${col}`
-      original[name] = cellValue(excelRow.getCell(col))
-    }
-    const get = (field: Field) => {
-      const col = found.get(field)
-      return col ? cellValue(excelRow.getCell(col)) : null
-    }
+    const row = sheet.getRow(n)
+    if (!row.hasValues) continue
+    const original: Record<string, unknown> = {}, values: Partial<Record<Field, unknown>> = {}
+    for (let col = 1; col <= Math.min(header.cellCount, 100); col++) original[normalizeText(cellValue(header.getCell(col))) || `列${col}`] = cellValue(row.getCell(col))
+    for (const [field, col] of found) values[field] = cellValue(row.getCell(col))
+    records.push({ sourceRow: n, values, original })
+  }
+  return buildImportPreview(records, fileHash, ledger, { sheetNames, sheetName, warnings, date1904: Boolean(workbook.properties.date1904), onProgress })
+}
+export type StandardRecord = { sourceRow: number; values: Partial<Record<Field, unknown>>; original: Record<string, unknown> }
+export function buildImportPreview(records: StandardRecord[], fileHash: string, ledger: Ledger, options: { sheetName?: string; sheetNames?: string[]; warnings?: string[]; date1904?: boolean; onProgress?: (current: number, total: number) => void } = {}): ImportPreview {
+  const accounts = [...ledger.accounts], rows: PreviewRow[] = [], bindings: ImportPreview['bindings'] = []
+  const warnings = options.warnings ?? [], date1904 = options.date1904 ?? false
+  for (const [index, record] of records.entries()) {
+    const n = record.sourceRow, original = record.original
+    const get = (field: Field) => record.values[field] ?? null
+    if (index % 500 === 0) options.onProgress?.(index, records.length)
     try {
       if (warnings.some((w) => w.includes('必要列') || w.includes('多个同名列')))
         throw new Error('请先修复表头映射')
@@ -299,11 +295,11 @@ export function parseWorkbook(
       })
     }
   }
-  onProgress?.(sheet.rowCount - 1, sheet.rowCount - 1)
+  options.onProgress?.(records.length, records.length)
   return {
     fileHash,
-    sheetNames,
-    selectedSheet: sheetName,
+    sheetNames: options.sheetNames ?? ['交易总表'],
+    selectedSheet: options.sheetName ?? '交易总表',
     rows: matchImportRows(rows, ledger),
     accounts: accounts.filter((a) => !ledger.accounts.some((old) => old.accountId === a.accountId)),
     bindings,

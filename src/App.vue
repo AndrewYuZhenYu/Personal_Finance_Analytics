@@ -34,6 +34,7 @@ const CloudPanel = defineAsyncComponent(() => import('./components/CloudPanel.vu
 const ReconciliationPanel = defineAsyncComponent(() => import('./components/ReconciliationPanel.vue'))
 const CategoryManager = defineAsyncComponent(() => import('./components/CategoryManager.vue'))
 import { chartRegistry, p0Charts } from './charts/registry'
+import type { StandardRecord } from './domain/import'
 import { selected } from './domain/analytics'
 import { backupBlob, downloadBlob, exportCsv, exportStandardXlsx, validateBackup } from './domain/backup'
 import { categoryName, merchantKeyFor } from './domain/categories'
@@ -56,13 +57,13 @@ import { useLedgerStore } from './stores/ledger'
 const brandMarkUrl = `${import.meta.env.BASE_URL}brand-mark.webp?v=2`
 const store = useLedgerStore()
 const authReady = ref(false)
-const importWizard = ref<{ importGeneratedFile: (file: File, automatic: boolean) => Promise<string> } | null>(null)
+const importWizard = ref<{ importStructuredRows: (records: StandardRecord[], sourceHash: string) => Promise<string> } | null>(null)
 const pdfImportError = ref('')
 const pdfPanel = ref<{ clearPasswords: () => void } | null>(null)
-async function acceptPdfXlsx(file: File, automatic: boolean): Promise<string> {
+async function acceptPdfXlsx(records: StandardRecord[], sourceHash: string): Promise<string> {
   if (!importWizard.value) return '入库组件尚未就绪，请重试'
   pdfImportError.value = ''
-  return importWizard.value.importGeneratedFile(file, automatic)
+  return importWizard.value.importStructuredRows(records, sourceHash)
 }
 const nav = [
   { id: 'overview', name: '财务总览', icon: LayoutDashboard, group: '分析' },

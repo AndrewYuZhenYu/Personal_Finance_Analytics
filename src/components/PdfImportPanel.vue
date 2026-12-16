@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref, watch, nextTick } from 'vue'
+import { sha256, type StandardRecord } from '../domain/import'
 import { useLedgerStore } from '../stores/ledger'
 
 type PdfEntry = {
@@ -17,7 +18,7 @@ type PdfReport = {
   summary: { exported: number; duplicate_files: number; failed_files: number }
   issues?: unknown[]
 }
-type PdfResult = { xlsx: Uint8Array | null; report: PdfReport; requiresReview: boolean }
+type PdfResult = { standardRows?: StandardRecord[]; rows?: unknown[]; xlsx: Uint8Array | null; report: PdfReport; requiresReview: boolean }
 type PdfMessage = {
   type: string
   id?: number
@@ -28,10 +29,11 @@ type PdfMessage = {
 }
 
 const emit = defineEmits<{ reset: [] }>()
-const props = defineProps<{ importError?: string; onImport: (file: File, automatic: boolean) => Promise<string> }>()
+const props = defineProps<{ importError?: string; onImport: (records: StandardRecord[], sourceHash: string) => Promise<string> }>()
 const store = useLedgerStore()
 const entries = ref<PdfEntry[]>([])
 const importing = ref(false), importOutcome = ref('')
+const sourceHash = ref('')
 const busy = ref(false)
 const autoImport = ref(false)
 const reviewConfirmed = ref(false)
@@ -187,7 +189,7 @@ function finishResult(batch: PdfEntry[], outcomes: Map<number, string>, converte
     ? '部分文件失败或存在解析异常。XLSX 仅包含已提取结果；请下载检查报告并确认后再入库。'
     : `转换完成，共提取 ${converted.report.summary.exported} 笔。`
   stopConversion()
-  if (autoImport.value && !converted.requiresReview && converted.xlsx && store.mode !== 'demo') sendToDatabase(true)
+  if (autoImport.value && !converted.requiresReview && converted.xlsx && store.mode !== 'demo') sendToDatabase()
 }
 function startConversion() {
   if (busy.value || !entries.value.length) return
@@ -202,6 +204,8 @@ function startConversion() {
   stopProbeWorker()
   message.value = ''
   const batch = [...entries.value]
+  sourceHash.value = ''
+  void Promise.all(batch.map(async entry => sha256(await entry.file.arrayBuffer()))).then(async hashes => { sourceHash.value = await sha256(new TextEncoder().encode(JSON.stringify(hashes)).buffer) }).catch(() => { message.value = '源文件校验失败，无法入库；仍可下载转换结果' })
   const outcomes = new Map<number, string>()
   let worker: Worker
   try {
@@ -265,13 +269,13 @@ function downloadXlsx() {
 function downloadReport() {
   if (result.value) download(new TextEncoder().encode(JSON.stringify(result.value.report, null, 2)), 'PDF流水检查报告.json', 'application/json')
 }
-async function sendToDatabase(automatic = true) {
+async function sendToDatabase() {
   if (!result.value?.xlsx || store.mode === 'demo' || importing.value || importOutcome.value.startsWith('成功导入')) return
   if (result.value.requiresReview && !reviewConfirmed.value) { message.value = '请先查看检查报告并确认已提取结果'; return }
   importing.value = true
-  const buffer = result.value.xlsx.slice().buffer as ArrayBuffer
   try {
-    importOutcome.value = await props.onImport(new File([buffer], '银行流水总表.xlsx', { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), automatic)
+    if (!sourceHash.value || !result.value.standardRows) throw new Error('源文件校验或结构化预检尚未就绪，请稍后重试')
+    importOutcome.value = await props.onImport(result.value.standardRows, sourceHash.value)
     message.value = importOutcome.value
   } catch (error) { message.value = error instanceof Error ? error.message : '入库未完成，请重试' }
   finally { importing.value = false }
@@ -333,7 +337,7 @@ onBeforeUnmount(() => {
       <div class="button-row">
         <button class="ghost" type="button" :disabled="!result.xlsx || store.ledger.settings.privacy" @click="downloadXlsx">下载 XLSX</button>
         <button class="ghost" type="button" :disabled="store.ledger.settings.privacy" @click="downloadReport">下载检查报告</button>
-        <button class="primary" type="button" :disabled="importing || importOutcome.startsWith('成功导入') || !result.xlsx || store.mode === 'demo' || (result.requiresReview && !reviewConfirmed)" @click="sendToDatabase(true)">{{ importing ? '正在预检/等待入库确认…' : importOutcome.startsWith('成功导入') ? '已处理入库' : '导入财务数据库' }}</button>
+        <button class="primary" type="button" :disabled="importing || importOutcome.startsWith('成功导入') || !result.xlsx || store.mode === 'demo' || (result.requiresReview && !reviewConfirmed)" @click="sendToDatabase()">{{ importing ? '正在预检/等待入库确认…' : importOutcome.startsWith('成功导入') ? '已处理入库' : '导入财务数据库' }}</button>
       </div>
     </div>
     <p v-if="message || props.importError" class="notice" :class="{ warning: result?.requiresReview || !!props.importError }" role="status">{{ props.importError || message }}</p>

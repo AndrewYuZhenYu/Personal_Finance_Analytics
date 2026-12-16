@@ -13,6 +13,18 @@ scope.$libmupdf_wasm_Module = { locateFile: () => wasmUrl }
 const pending: MessageEvent[] = []
 scope.onmessage = (event) => { pending.push(event) }
 try {
+  const { HEADERS, rowValues } = await import('../vendor/bank_pdf_browser/index.mjs')
+  const nativePost = self.postMessage.bind(self) as unknown as (message: unknown, transfer: Transferable[]) => void
+  self.postMessage = ((message: { type?: string; result?: { rows?: unknown[]; standardRows?: unknown[] } }, transfer?: Transferable[]) => {
+    if (message.type === 'result' && message.result?.rows) {
+      message.result.standardRows = message.result.rows.map((row, index) => {
+        const cells = rowValues(row)
+        const values = Object.fromEntries(HEADERS.map((header: string, i: number) => [header, cells[i]]))
+        return { sourceRow: index + 2, values, original: values }
+      })
+    }
+    nativePost(message, transfer ?? [])
+  }) as typeof self.postMessage
   await import('../vendor/bank_pdf_browser/worker.mjs')
   const originalHandler = scope.onmessage as ((event: MessageEvent) => void) | null
   for (const event of pending) originalHandler?.(event)

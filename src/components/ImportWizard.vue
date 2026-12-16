@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import Decimal from 'decimal.js'
-import { STANDARD_HEADERS, bindPreviewAccount, type ImportPreview } from '../domain/import'
+import { STANDARD_HEADERS, bindPreviewAccount, buildImportPreview, type StandardRecord, type ImportPreview } from '../domain/import'
 import { moneyDecimal, formatAmount } from '../domain/money'
 import { useLedgerStore } from '../stores/ledger'
 
@@ -204,7 +204,18 @@ async function importGeneratedFile(file: File, automatic: boolean): Promise<stri
   generated.value = true; autoCommit.value = automatic; skipErrors.value = false
   return new Promise(resolve => { settleGenerated = resolve; readCurrent() })
 }
-defineExpose({ importGeneratedFile })
+async function importStructuredRows(records: StandardRecord[], sourceHash: string): Promise<string> {
+  if (loading.value || committing.value || (files.value.length && step.value < 3)) return '已有待处理文件，请先完成或清空当前任务'
+  resetWizard()
+  generated.value = true
+  fileHash.value = sourceHash
+  preview.value = buildImportPreview(records, sourceHash, store.ledger)
+  preview.value.fileName = 'PDF结构化流水'
+  step.value = 2
+  const ready = preview.value.rows.every(row => row.status === 'new' || row.status === 'duplicate') && !preview.value.headerWarnings.length
+  return new Promise(resolve => { settleGenerated = resolve; if (ready) void commit(); else message.value = 'PDF预检有异常或疑似项，请在此确认后继续入库' })
+}
+defineExpose({ importGeneratedFile, importStructuredRows })
 function refreshPreview() {
   if (!worker) return
   loading.value = true
@@ -244,7 +255,7 @@ async function commit() {
   progress.value = store.mode === 'cloud' ? '正在准备云端导入…' : ''
   try {
     if (!preview.value.rows.some(row => row.tx) && counts.value.error) throw new Error('所有记录均无法解析，请修正文件或跳过当前文件')
-    const kept = preview.value.rows.some(row => row.tx && row.decision === 'keep')
+    const kept = preview.value.rows.some(row => row.tx && (row.decision === 'keep' || row.status === 'duplicate'))
     const count = kept ? await store.commitImport(preview.value, (completed, total) => {
       progress.value = `云端入库 ${completed}/${total}`
     }) : 0

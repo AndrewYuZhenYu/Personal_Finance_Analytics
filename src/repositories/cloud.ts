@@ -148,7 +148,7 @@ export async function loadCloud(uid: string, trusted = cloudCacheTrusted()): Pro
   metadataCache.clear()
   docs.forEach((snapshot, index) => {
     if (!['accounts', 'categories', 'rules', 'links', 'coverage', 'settings'].includes(names[index])) return
-    for (const item of snapshot.docs) metadataCache.set(`${names[index]}/${item.id}`, stable(item.data()))
+    for (const item of snapshot.docs) metadataCache.set(`${uid}/${names[index]}/${item.id}`, stable(item.data()))
   })
   result.accounts = values[0] as Ledger['accounts']
   result.transactions = (values[1] as Ledger['transactions']).map((tx) => ({
@@ -208,8 +208,8 @@ export function watchCloud(
                 }))
               : list
         if (['accounts', 'categories', 'rules', 'links', 'coverage', 'settings'].includes(name)) {
-          for (const key of metadataCache.keys()) if (key.startsWith(`${name}/`)) metadataCache.delete(key)
-          for (const item of snapshot.docs) metadataCache.set(`${name}/${item.id}`, stable(item.data()))
+          for (const key of metadataCache.keys()) if (key.startsWith(`${uid}/${name}/`)) metadataCache.delete(key)
+          for (const item of snapshot.docs) metadataCache.set(`${uid}/${name}/${item.id}`, stable(item.data()))
         }
         states[index] = snapshot.metadata.hasPendingWrites
           ? 'pending'
@@ -234,7 +234,7 @@ export async function commitCloudImport(
 ): Promise<number> {
   if (!navigator.onLine) throw new Error('正式云导入需要在线连接')
   const { db } = initFirebase()
-  const rows = preview.rows.filter((r) => r.tx && r.decision === 'keep')
+  const rows = preview.rows.filter((r) => r.tx && (r.decision === 'keep' || r.status === 'duplicate'))
   if (!rows.length) throw new Error('没有可导入的交易')
   const planHash = await sha256(new TextEncoder().encode(stable({ sheet: preview.selectedSheet, rows: preview.rows.map(row => ({ sourceRow: row.sourceRow, decision: row.decision, original: row.original, parsed: row.tx ? { date: row.tx.bookingDate, time: row.tx.transactionTime, currency: row.tx.currency, amount: row.tx.amount, balance: row.tx.balance, summary: row.tx.summary, counterparty: row.tx.counterpartyName, reference: row.tx.reference } : null })) })).buffer)
   const batchId = `file-${preview.fileHash}`,
@@ -267,7 +267,7 @@ export async function commitCloudImport(
     for (const snapshot of partial.docs) {
       const previous = snapshot.data() as Transaction
       const current = rowsBySource.get(previous.sourceRow)
-      if (!current?.tx) continue
+      if (!current?.tx || current.decision !== 'keep') throw new Error('中断批次中已写入的源行不在本次选择中，请恢复原选择')
       if (context.accounts.some(a => a.accountId === current.tx!.accountId) && current.tx.accountId !== previous.accountId) throw new Error('重试账户映射与已提交记录不同，请恢复原映射')
       const oldId = accountIds.get(current.tx.accountId)
       if (oldId && oldId !== previous.accountId)
@@ -283,6 +283,8 @@ export async function commitCloudImport(
       }
     }
     preview.accounts = preview.accounts.filter((account) => !accountIds.has(account.accountId))
+    for (const snapshot of partial.docs) { const previous = snapshot.data() as Transaction; const current = rowsBySource.get(previous.sourceRow)?.tx; if (!current || current.fingerprint !== previous.fingerprint) throw new Error('旧中断批次与当前文件/映射不一致，已停止恢复') }
+    await setDoc(batchRef, { planHash }, { merge: true })
   }
   const accountsBatch = writeBatch(db)
   for (const account of preview.accounts)
@@ -297,89 +299,58 @@ export async function commitCloudImport(
     [...context.accounts, ...preview.accounts],
     context.rules, context.categories, context.settings.ownerName,
   )
-  const appearances = new Map<string, number>()
-  const occurrences = rows.map((row) => {
-    const fingerprint = row.tx!.fingerprint
-    const occurrence = (appearances.get(fingerprint) ?? 0) + 1
-    appearances.set(fingerprint, occurrence)
-    return occurrence
-  })
   let added = 0, duplicates = 0,
     total = 0,
     lastCheckpoint = 0
-  async function commitRow(rowIndex: number): Promise<'created' | 'existing' | 'duplicate'> {
-    const row = rows[rowIndex]
+  const plans = await Promise.all(rows.map(async (row, index) => {
     const tx = row.tx!
     const strong = Boolean(tx.reference || (tx.transactionTime && tx.balance))
-    const key = strong
-      ? await sha256(new TextEncoder().encode(`${tx.fingerprint}:${occurrences[rowIndex]}`).buffer)
-      : null
-    const identityRef = key ? doc(db, 'users', uid, 'fingerprints', key) : null
-    const deterministicId = await sha256(
-      new TextEncoder().encode(`${preview.fileHash}:${preview.selectedSheet}:${row.sourceRow}`)
-        .buffer as ArrayBuffer,
-    )
-    const txRef = doc(db, 'users', uid, 'transactions', deterministicId)
-    const safe = cleanTx({ ...tx, txId: deterministicId, batchIds: [batchId] })
-    const annotation = { ...predictions[rowIndex], txId: deterministicId }
-    return runTransaction(db, async (transaction) => {
-      const prior = identityRef ? await transaction.get(identityRef) : null
-      const existing = await transaction.get(txRef)
-      if (existing.exists()) {
-        if (identityRef && !prior?.exists())
-          transaction.set(identityRef, {
-            txId: deterministicId,
-            batchId,
-            accountId: tx.accountId,
-            currency: tx.currency,
-            createdAt: new Date().toISOString(),
-          })
-        return 'existing'
+    const key = strong ? await sha256(new TextEncoder().encode(`${tx.fingerprint}:1`).buffer) : null
+    const txId = await sha256(new TextEncoder().encode(`${preview.fileHash}:${preview.selectedSheet}:${row.sourceRow}`).buffer)
+    return { tx, txId, identityRef: key ? doc(db, 'users', uid, 'fingerprints', key) : null, txRef: doc(db, 'users', uid, 'transactions', txId), annotation: { ...predictions[index], txId }, safe: cleanTx({ ...tx, txId, batchIds: [batchId] }) }
+  }))
+  // Bounded transactions: all identity, row and owning-batch reads precede writes.
+  for (let start = 0; start < plans.length; start += 40) {
+    const chunk = plans.slice(start, start + 40)
+    const outcome = await runTransaction(db, async transaction => {
+      const states = await Promise.all(chunk.map(async plan => ({ plan, prior: plan.identityRef ? await transaction.get(plan.identityRef) : null, existing: await transaction.get(plan.txRef) })))
+      const owners = await Promise.all(states.map(async state => {
+        if (!state.prior?.exists() || state.existing.exists()) return null
+        const ownerTx = await transaction.get(doc(db, 'users', uid, 'transactions', String(state.prior.data().txId)))
+        const ownerBatchIds = (ownerTx.data()?.batchIds as string[] | undefined) ?? []
+        const batches = await Promise.all(ownerBatchIds.map(id => transaction.get(doc(db, 'users', uid, 'importBatches', id))))
+        if (!ownerTx.exists() || !batches.some(batch => batch.data()?.status === 'complete')) throw new Error('相同交易属于未完成或不完整的批次，请先恢复原批次')
+        return ownerTx
+      }))
+      let created = 0, existing = 0, duplicate = 0
+      for (const [index, { plan, prior, existing: stored }] of states.entries()) {
+        if (stored.exists()) {
+          if (stored.data().fingerprint !== plan.safe.fingerprint) throw new Error('中断批次来源行与当前解析结果不一致，已停止覆盖')
+          existing++
+          if (plan.identityRef && !prior?.exists()) transaction.set(plan.identityRef, { txId: plan.txId, batchId, accountId: plan.tx.accountId, currency: plan.tx.currency, createdAt: plan.safe.createdAt })
+          continue
+        }
+        const owner = owners[index]
+        if (owner) {
+          const ids = owner.data().batchIds as string[]
+          if (!ids.includes(batchId)) {
+            if (ids.length >= 10) throw new Error('交易来源批次数达到安全上限，请保留原始文件并联系维护者')
+            transaction.update(owner.ref, { batchIds: [...ids, batchId] })
+          }
+          duplicate++; continue
+        }
+        transaction.set(plan.txRef, plan.safe)
+        transaction.set(doc(db, 'users', uid, 'annotations', plan.txId), plan.annotation)
+        if (plan.identityRef) transaction.set(plan.identityRef, { txId: plan.txId, batchId, accountId: plan.tx.accountId, currency: plan.tx.currency, createdAt: plan.safe.createdAt })
+        created++
       }
-      if (prior?.exists()) {
-        const ownerTx = await transaction.get(
-          doc(db, 'users', uid, 'transactions', String(prior.data().txId)),
-        )
-        const ownerBatchId = (ownerTx.data()?.batchIds as string[] | undefined)?.[0]
-        if (!ownerBatchId) throw new Error('云端身份索引缺少来源批次，请先核对数据')
-        const ownerBatch = await transaction.get(doc(db, 'users', uid, 'importBatches', ownerBatchId))
-        if (ownerBatch.data()?.status !== 'complete')
-          throw new Error('相同交易属于尚未完成的云端批次，请先恢复该批次')
-        return 'duplicate'
-      }
-      transaction.set(txRef, safe)
-      transaction.set(doc(db, 'users', uid, 'annotations', deterministicId), annotation)
-      if (identityRef)
-        transaction.set(identityRef, {
-          txId: deterministicId,
-          batchId,
-          accountId: tx.accountId,
-          currency: tx.currency,
-          createdAt: new Date().toISOString(),
-        })
-      return 'created'
+      return { created, existing, duplicate }
     })
+    added += outcome.created; total += outcome.created + outcome.existing; duplicates += outcome.duplicate
+    onProgress?.(Math.min(start + 40, plans.length), plans.length)
+    if (total - lastCheckpoint >= 100) { await setDoc(batchRef, { count: total }, { merge: true }); lastCheckpoint = total }
   }
-  // Keep identity checks atomic while avoiding one network round trip per row in series.
-  for (let start = 0; start < rows.length; start += 8) {
-    const results = await Promise.allSettled(
-      rows.slice(start, start + 8).map((_, offset) => commitRow(start + offset)),
-    )
-    const failed = results.find((result): result is PromiseRejectedResult => result.status === 'rejected')
-    if (failed) throw failed.reason
-    for (const result of results) {
-      if (result.status !== 'fulfilled') continue
-      if (result.value === 'duplicate') duplicates++
-      if (result.value === 'created') added++
-      if (result.value !== 'duplicate') total++
-    }
-    onProgress?.(Math.min(start + 8, rows.length), rows.length)
-    if (total - lastCheckpoint >= 100) {
-      await setDoc(batchRef, { count: total }, { merge: true })
-      lastCheckpoint = total
-    }
-  }
-  await setDoc(batchRef, { status: 'complete', count: total, duplicateCount: preview.rows.filter(row => row.status === 'duplicate').length + duplicates, skippedCount: preview.rows.filter(row => row.decision === 'skip' && row.status !== 'duplicate').length }, { merge: true })
+  await setDoc(batchRef, { status: 'complete', count: total, duplicateCount: duplicates, skippedCount: preview.rows.filter(row => row.decision === 'skip' && row.status !== 'duplicate').length }, { merge: true })
   return added
 }
 export async function updateCloudAnnotation(uid: string, next: Annotation, expectedRevision: number) {
@@ -434,12 +405,15 @@ export async function removeCloudBatch(uid: string, batchId: string): Promise<vo
   if (!existing.exists()) throw new Error('云端批次不存在')
   await setDoc(batchRef, { status: 'failed' }, { merge: true })
   const transactions = await getDocs(query(root(uid, 'transactions'), where('batchIds', 'array-contains', batchId)))
-  const ids = new Set(transactions.docs.map((item) => item.id))
+  const exclusive = transactions.docs.filter(item => (item.data().batchIds as string[]).length === 1)
+  const shared = transactions.docs.filter(item => (item.data().batchIds as string[]).length > 1)
+  const ids = new Set(exclusive.map(item => item.id))
+  for (const item of shared) await runTransaction(db, async transaction => { const latest = await transaction.get(item.ref); if (!latest.exists()) return; const batchIds = (latest.data().batchIds as string[]).filter(id => id !== batchId); if (!batchIds.length) throw new Error('来源引用已改变，请刷新后重试'); transaction.update(item.ref, { batchIds }) })
   const links = await getDocs(root(uid, 'links'))
   const fingerprints = await getDocs(query(root(uid, 'fingerprints'), where('batchId', '==', batchId)))
   const fingerprintRefs = new Map<string, typeof fingerprints.docs[number]['ref']>()
-  for (const item of fingerprints.docs) fingerprintRefs.set(String(item.data().txId), item.ref)
-  for (const item of transactions.docs) {
+  for (const item of fingerprints.docs) if (ids.has(String(item.data().txId))) fingerprintRefs.set(String(item.data().txId), item.ref)
+  for (const item of exclusive) {
     if (fingerprintRefs.has(item.id)) continue
     const tx = item.data() as Transaction
     if (!tx.reference && !(tx.transactionTime && tx.balance)) continue
@@ -447,7 +421,7 @@ export async function removeCloudBatch(uid: string, batchId: string): Promise<vo
     for (const fingerprint of legacy.docs) fingerprintRefs.set(item.id, fingerprint.ref)
   }
   const refs = [
-    ...transactions.docs.flatMap((item) => [item.ref, doc(db, 'users', uid, 'annotations', item.id)]),
+    ...exclusive.flatMap((item) => [item.ref, doc(db, 'users', uid, 'annotations', item.id)]),
     ...fingerprintRefs.values(),
     ...links.docs.filter((item) => (item.data().txIds as string[] | undefined)?.some((id) => ids.has(id))).map((item) => item.ref),
   ]
@@ -472,15 +446,20 @@ export async function saveCloudMetadata(uid: string, ledger: Ledger) {
   for (const l of ledger.links) all.push(['links', l.linkId, l])
   for (const c of ledger.coverage) all.push(['coverage', c.coverageId, c])
   all.push(['settings', 'main', ledger.settings])
-  const operations = all.filter(
-    ([collectionName, id, value]) => metadataCache.get(`${collectionName}/${id}`) !== stable(value),
-  )
-  for (let i = 0; i < operations.length; i += 100) {
-    const batch = writeBatch(db)
-    for (const [collectionName, id, value] of operations.slice(i, i + 100))
-      batch.set(doc(db, 'users', uid, collectionName, id), value)
-    await batch.commit()
-    for (const [collectionName, id, value] of operations.slice(i, i + 100))
-      metadataCache.set(`${collectionName}/${id}`, stable(value))
+  // Freeze values and their observed base before the first asynchronous read.
+  const operations = all.map(([collectionName, id, value]) => ({ collectionName, id, value: JSON.parse(JSON.stringify(value)), expected: metadataCache.get(`${uid}/${collectionName}/${id}`) }))
+    .filter(op => op.expected !== stable(op.value))
+  for (let i = 0; i < operations.length; i += 50) {
+    const chunk = operations.slice(i, i + 50)
+    await runTransaction(db, async transaction => {
+      const refs = chunk.map(op => doc(db, 'users', uid, op.collectionName, op.id))
+      const snapshots = await Promise.all(refs.map(ref => transaction.get(ref)))
+      for (const [index, op] of chunk.entries()) {
+        const current = snapshots[index]!.exists() ? stable(snapshots[index]!.data()) : undefined
+        if (current !== op.expected && current !== stable(op.value)) throw new Error(`云端${op.collectionName}已被其他设备修改；本次未覆盖，请重连核对后重试（${op.id}）`)
+      }
+      for (const [index, op] of chunk.entries()) if (stable(snapshots[index]!.data()) !== stable(op.value)) transaction.set(refs[index]!, op.value)
+    })
+    for (const op of chunk) metadataCache.set(`${uid}/${op.collectionName}/${op.id}`, stable(op.value))
   }
 }
