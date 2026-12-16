@@ -12,13 +12,14 @@ type PdfEntry = {
   detail: string
   parsed: number
   unparsed: number
+  cached?: { rows: unknown[]; report: PdfReport; requiresReview: boolean }
 }
 type PdfReport = {
   files: { file: string; status: string; parsed?: number; unparsed?: number; error?: string }[]
   summary: { exported: number; duplicate_files: number; failed_files: number }
   issues?: unknown[]
 }
-type PdfResult = { standardRows?: StandardRecord[]; rows?: unknown[]; xlsx: Uint8Array | null; report: PdfReport; requiresReview: boolean }
+type PdfResult = { cachedResults?: { id: number; result: { rows: unknown[]; report: PdfReport; requiresReview: boolean } }[]; standardRows?: StandardRecord[]; rows?: unknown[]; xlsx: Uint8Array | null; report: PdfReport; requiresReview: boolean }
 type PdfMessage = {
   type: string
   id?: number
@@ -42,7 +43,8 @@ const message = ref('')
 const progressText = ref('')
 const progressPercent = ref(0)
 const tally = ref({ ok: 0, failed: 0, review: 0, duplicate: 0, unknown: 0 })
-let serial = 0
+let serial = 0, sourceEpoch = 0
+let sourceReady: Promise<string> = Promise.resolve('')
 let probeWorker: Worker | null = null
 let convertWorker: Worker | null = null
 let probeTimer: ReturnType<typeof setTimeout> | null = null
@@ -65,6 +67,7 @@ const stages: Record<string, string> = {
 function resetResult() {
   emit('reset')
   result.value = null
+  sourceEpoch++
   importOutcome.value = ''
   reviewConfirmed.value = false
   tally.value = { ok: 0, failed: 0, review: 0, duplicate: 0, unknown: 0 }
@@ -161,6 +164,7 @@ function cancelConversion() {
   message.value = '转换已取消，可重新填写密码后再试。'
 }
 function finishResult(batch: PdfEntry[], outcomes: Map<number, string>, converted: PdfResult) {
+  for (const cache of converted.cachedResults ?? []) { const entry = entries.value.find(entry => entry.id === cache.id); if (entry) entry.cached = cache.result }
   result.value = converted
   const counts = { ok: 0, failed: 0, review: 0, duplicate: 0, unknown: 0 }
   let fileIndex = 0
@@ -193,7 +197,7 @@ function finishResult(batch: PdfEntry[], outcomes: Map<number, string>, converte
 }
 function startConversion() {
   if (busy.value || !entries.value.length) return
-  const missing = entries.value.filter((entry) => entry.needsPassword === true && !entry.password)
+  const missing = entries.value.filter((entry) => entry.needsPassword === true && !entry.password && !entry.cached)
   if (missing.length) {
     for (const entry of missing) entry.detail = '缺少密码：请填写后再转换'
     message.value = `有 ${missing.length} 份加密 PDF 尚未填写密码。`
@@ -205,7 +209,9 @@ function startConversion() {
   message.value = ''
   const batch = [...entries.value]
   sourceHash.value = ''
-  void Promise.all(batch.map(async entry => sha256(await entry.file.arrayBuffer()))).then(async hashes => { sourceHash.value = await sha256(new TextEncoder().encode(JSON.stringify(hashes)).buffer) }).catch(() => { message.value = '源文件校验失败，无法入库；仍可下载转换结果' })
+  const epoch = sourceEpoch
+  sourceReady = Promise.all(batch.map(async entry => sha256(await entry.file.arrayBuffer()))).then(hashes => sha256(new TextEncoder().encode(JSON.stringify(hashes)).buffer))
+  void sourceReady.then(hash => { if (epoch === sourceEpoch) sourceHash.value = hash }).catch(() => { if (epoch === sourceEpoch) message.value = '源文件校验失败，无法入库' })
   const outcomes = new Map<number, string>()
   let worker: Worker
   try {
@@ -246,7 +252,7 @@ function startConversion() {
   }
   try {
     worker.onmessageerror = () => { stopConversion(); message.value = 'PDF返回数据无法读取，请重试' }
-    worker.postMessage({ type: 'convert', id: 1, inputs: batch.map((entry) => ({ file: entry.file, password: entry.password || undefined })) })
+    worker.postMessage({ type: 'convertCached', id: 1, inputs: batch.map((entry) => ({ id: entry.id, file: entry.file, password: entry.password || undefined, cached: entry.cached ? JSON.parse(JSON.stringify(entry.cached)) : undefined })) })
   } catch {
     stopConversion()
     message.value = '无法提交转换任务，请重试。'
@@ -274,7 +280,8 @@ async function sendToDatabase() {
   if (result.value.requiresReview && !reviewConfirmed.value) { message.value = '请先查看检查报告并确认已提取结果'; return }
   importing.value = true
   try {
-    if (!sourceHash.value || !result.value.standardRows) throw new Error('源文件校验或结构化预检尚未就绪，请稍后重试')
+    sourceHash.value = await sourceReady
+    if (!sourceHash.value || !result.value?.standardRows) throw new Error('源文件校验或结构化预检尚未就绪，请稍后重试')
     importOutcome.value = await props.onImport(result.value.standardRows, sourceHash.value)
     message.value = importOutcome.value
   } catch (error) { message.value = error instanceof Error ? error.message : '入库未完成，请重试' }
@@ -319,7 +326,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
     <div class="pdf-actions button-row">
-      <button class="primary" type="button" :disabled="busy || importing || !entries.length" @click="startConversion">{{ busy ? '正在转换…' : '开始转换' }}</button>
+      <button class="primary" type="button" :disabled="busy || importing || !entries.length" @click="startConversion">{{ busy ? '正在转换…' : entries.some(entry => entry.cached) ? '复用成功结果，重试未完成文件' : '开始转换' }}</button>
       <button class="ghost" type="button" :disabled="!busy" @click="cancelConversion">取消</button>
       <button class="ghost" type="button" :disabled="busy || importing || !entries.length" @click="clearFiles">清空文件</button>
       <label class="checkbox"><input v-model="autoImport" type="checkbox" :disabled="busy || importing" />转换无异常时自动入库</label>

@@ -266,8 +266,8 @@ export async function commitCloudImport(
     const accountIds = new Map<string, string>()
     for (const snapshot of partial.docs) {
       const previous = snapshot.data() as Transaction
-      const current = rowsBySource.get(previous.sourceRow)
-      if (!current?.tx || current.decision !== 'keep') throw new Error('中断批次中已写入的源行不在本次选择中，请恢复原选择')
+      const current = (previous.batchIds[0] !== batchId ? preview.rows.find(row => row.tx?.fingerprint === previous.fingerprint) : rowsBySource.get(previous.sourceRow))
+      if (!current?.tx || (current.decision !== 'keep' && current.status !== 'duplicate')) throw new Error('中断批次中已写入的源行不在本次选择中，请恢复原选择')
       if (context.accounts.some(a => a.accountId === current.tx!.accountId) && current.tx.accountId !== previous.accountId) throw new Error('重试账户映射与已提交记录不同，请恢复原映射')
       const oldId = accountIds.get(current.tx.accountId)
       if (oldId && oldId !== previous.accountId)
@@ -283,7 +283,7 @@ export async function commitCloudImport(
       }
     }
     preview.accounts = preview.accounts.filter((account) => !accountIds.has(account.accountId))
-    for (const snapshot of partial.docs) { const previous = snapshot.data() as Transaction; const current = rowsBySource.get(previous.sourceRow)?.tx; if (!current || current.fingerprint !== previous.fingerprint) throw new Error('旧中断批次与当前文件/映射不一致，已停止恢复') }
+    for (const snapshot of partial.docs) { const previous = snapshot.data() as Transaction; const current = (previous.batchIds[0] !== batchId ? preview.rows.find(row => row.tx?.fingerprint === previous.fingerprint) : rowsBySource.get(previous.sourceRow))?.tx; if (!current || current.fingerprint !== previous.fingerprint) throw new Error('旧中断批次与当前文件/映射不一致，已停止恢复') }
     await setDoc(batchRef, { planHash }, { merge: true })
   }
   const accountsBatch = writeBatch(db)
@@ -291,9 +291,12 @@ export async function commitCloudImport(
     if (rows.some((row) => row.tx?.accountId === account.accountId))
       accountsBatch.set(doc(db, 'users', uid, 'accounts', account.accountId), {
         ...account,
-        sourceAccountKeys: account.sourceAccountKeys.map((key) => key.slice(-4)),
+        sourceAccountKeys: account.sourceAccountKeys.map((key) => key.startsWith('sha256:') ? key : key.slice(-4)),
       })
   await accountsBatch.commit()
+  const bindingsByAccount = new Map<string, string[]>()
+  for (const binding of preview.bindings) { const keys = bindingsByAccount.get(binding.accountId) ?? []; keys.push(binding.sourceKey.startsWith('sha256:') ? binding.sourceKey : binding.sourceKey.slice(-4)); bindingsByAccount.set(binding.accountId,keys) }
+  for (const [accountId, keys] of bindingsByAccount) await runTransaction(db,async transaction => { const ref = doc(db,'users',uid,'accounts',accountId); const snapshot = await transaction.get(ref); if (!snapshot.exists()) throw new Error('绑定账户已不存在'); const sourceAccountKeys = [...new Set([...(snapshot.data().sourceAccountKeys as string[]),...keys])]; if (sourceAccountKeys.length > 20) throw new Error('账户来源标识超过20个，请检查映射'); transaction.update(ref,{sourceAccountKeys}) })
   const predictions = classifyMany(
     rows.map((row) => row.tx!),
     [...context.accounts, ...preview.accounts],
@@ -307,16 +310,17 @@ export async function commitCloudImport(
     const strong = Boolean(tx.reference || (tx.transactionTime && tx.balance))
     const key = strong ? await sha256(new TextEncoder().encode(`${tx.fingerprint}:1`).buffer) : null
     const txId = await sha256(new TextEncoder().encode(`${preview.fileHash}:${preview.selectedSheet}:${row.sourceRow}`).buffer)
-    return { tx, txId, identityRef: key ? doc(db, 'users', uid, 'fingerprints', key) : null, txRef: doc(db, 'users', uid, 'transactions', txId), annotation: { ...predictions[index], txId }, safe: cleanTx({ ...tx, txId, batchIds: [batchId] }) }
+    const known = row.status === 'duplicate' ? context.transactions.find(existing => existing.fingerprint === tx.fingerprint) : undefined
+    return { tx, txId, knownRef: known ? doc(db,'users',uid,'transactions',known.txId) : null, identityRef: key ? doc(db, 'users', uid, 'fingerprints', key) : null, txRef: doc(db, 'users', uid, 'transactions', txId), annotation: { ...predictions[index], txId }, safe: cleanTx({ ...tx, txId, batchIds: [batchId] }) }
   }))
   // Bounded transactions: all identity, row and owning-batch reads precede writes.
   for (let start = 0; start < plans.length; start += 40) {
     const chunk = plans.slice(start, start + 40)
     const outcome = await runTransaction(db, async transaction => {
-      const states = await Promise.all(chunk.map(async plan => ({ plan, prior: plan.identityRef ? await transaction.get(plan.identityRef) : null, existing: await transaction.get(plan.txRef) })))
+      const states = await Promise.all(chunk.map(async plan => ({ plan, prior: plan.identityRef ? await transaction.get(plan.identityRef) : null, existing: await transaction.get(plan.txRef), known: plan.knownRef ? await transaction.get(plan.knownRef) : null })))
       const owners = await Promise.all(states.map(async state => {
-        if (!state.prior?.exists() || state.existing.exists()) return null
-        const ownerTx = await transaction.get(doc(db, 'users', uid, 'transactions', String(state.prior.data().txId)))
+        if (state.existing.exists() || (!state.prior?.exists() && !state.known?.exists())) return null
+        const ownerTx = state.known?.exists() ? state.known : await transaction.get(doc(db, 'users', uid, 'transactions', String(state.prior!.data()!.txId)))
         const ownerBatchIds = (ownerTx.data()?.batchIds as string[] | undefined) ?? []
         const batches = await Promise.all(ownerBatchIds.map(id => transaction.get(doc(db, 'users', uid, 'importBatches', id))))
         if (!ownerTx.exists() || !batches.some(batch => batch.data()?.status === 'complete')) throw new Error('相同交易属于未完成或不完整的批次，请先恢复原批次')
@@ -338,6 +342,7 @@ export async function commitCloudImport(
             if (ids.length >= 10) throw new Error('交易来源批次数达到安全上限，请保留原始文件并联系维护者')
             transaction.update(owner.ref, { batchIds: [...ids, batchId] })
           }
+          if (plan.identityRef && !prior?.exists()) transaction.set(plan.identityRef,{ txId:owner.id,batchId:ids[0],accountId:plan.tx.accountId,currency:plan.tx.currency,createdAt:plan.safe.createdAt })
           duplicate++; continue
         }
         if (plan.identityRef && writtenIdentities.has(plan.identityRef.path)) { duplicate++; continue }
@@ -442,7 +447,7 @@ export async function saveCloudMetadata(uid: string, ledger: Ledger) {
     all.push([
       'accounts',
       a.accountId,
-      { ...a, sourceAccountKeys: a.sourceAccountKeys.map((key) => key.slice(-4)) },
+      { ...a, sourceAccountKeys: a.sourceAccountKeys.map((key) => key.startsWith('sha256:') ? key : key.slice(-4)) },
     ])
   for (const c of ledger.categories) all.push(['categories', c.categoryId, c])
   for (const r of ledger.rules) all.push(['rules', r.ruleId, r])

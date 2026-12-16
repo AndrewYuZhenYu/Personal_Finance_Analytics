@@ -307,6 +307,33 @@ export function buildImportPreview(records: StandardRecord[], fileHash: string, 
     fileName: '',
   }
 }
+export async function attachAccountDigests(preview: ImportPreview, ledger: Ledger): Promise<ImportPreview> {
+  const accountMap = new Map(preview.accounts.map(account => [account.accountId, account]))
+  const aliases = new Map<string, string>()
+  for (const row of preview.rows) {
+    if (!row.tx || !row.account) continue
+    const key = String(row.original['账户标识'] ?? row.account.sourceAccountKeys.find(key => !key.startsWith('sha256:')) ?? '').normalize('NFKC').replace(/[\s*＊·-]/g,'').toUpperCase()
+    const aliasKey = `${row.account.bankName}:${key}`
+    let digest = aliases.get(aliasKey)
+    if (!digest) { digest = `sha256:${await sha256(new TextEncoder().encode(aliasKey).buffer)}`; aliases.set(aliasKey,digest) }
+    const matches = ledger.accounts.filter(account => account.bankName === row.account!.bankName && account.sourceAccountKeys.includes(digest!))
+    if (matches.length > 1) { preview.headerWarnings.push('账户摘要标识存在多个匹配，请明确绑定'); continue }
+    const target = matches[0] ?? row.account
+    if (target.accountId !== row.tx.accountId) {
+      row.tx.accountId = target.accountId; row.account = target; row.tx.fingerprint = transactionFingerprint(row.tx)
+    }
+    const candidate = accountMap.get(target.accountId)
+    if (candidate && !candidate.sourceAccountKeys.includes(digest)) candidate.sourceAccountKeys.push(digest)
+    if (!candidate && !target.sourceAccountKeys.includes(digest) && !preview.bindings.some(binding => binding.sourceKey === digest)) preview.bindings.push({sourceBank:target.bankName,sourceKey:digest,accountId:target.accountId})
+  }
+  preview.accounts = preview.accounts.filter(account => preview.rows.some(row => row.tx?.accountId === account.accountId))
+  for (const account of preview.accounts) {
+    const suffix = account.sourceAccountKeys[0]?.slice(-4)
+    if (suffix && ledger.accounts.some(existing => existing.bankName === account.bankName && existing.sourceAccountKeys.some(key => !key.startsWith('sha256:') && key.endsWith(suffix)))) preview.headerWarnings.push(`新账户「${account.displayName}」仅尾号与历史相似，请明确绑定或确认保留为新账户`)
+  }
+  matchImportRows(preview.rows,ledger)
+  return preview
+}
 export function bindPreviewAccount(
   preview: ImportPreview,
   newId: string,
@@ -316,8 +343,7 @@ export function bindPreviewAccount(
   const candidate = preview.accounts.find((a) => a.accountId === newId)
   const existing = ledger.accounts.find((a) => a.accountId === existingId)
   if (!candidate || !existing) throw new Error('账户映射不存在')
-  const sourceKey = candidate.sourceAccountKeys[0]
-  preview.bindings.push({ sourceBank: candidate.bankName, sourceKey, accountId: existingId })
+  for (const key of candidate.sourceAccountKeys) preview.bindings.push({ sourceBank: candidate.bankName, sourceKey:key, accountId:existingId })
   for (const row of preview.rows)
     if (row.tx?.accountId === newId) {
       row.tx.accountId = existingId

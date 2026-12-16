@@ -245,7 +245,7 @@ function exportCsv() {
           <tr
             v-for="(row, index) in data.rows"
             :key="`${row.label}-${index}`"
-            @click="emit('point', { chartId: id, label: row.label, dataIndex: index, key: row.key, value: row.value })"
+            @click="emit('point', { chartId: id, label: row.label, dataIndex: index, key: row.key, seriesId: row.key, value: row.value })"
           >
             <td>{{ row.label }}</td>
             <td v-if="!seriesColumns.length">{{ row.value.toLocaleString('zh-CN', { maximumFractionDigits: 2 }) }}</td>

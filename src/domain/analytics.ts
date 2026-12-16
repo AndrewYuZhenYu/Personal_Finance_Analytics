@@ -222,6 +222,10 @@ export function aggregate(ledger: Ledger, filter: DateFilter) {
       }
       b.covered = isCovered(date, ledger.coverage, chosenAccountIds, filter.currency)
     }
+  for (const date of daily.keys()) {
+    const key = monthKey(date)
+    if (!monthly.has(key)) monthly.set(key, bucket(key))
+  }
   const orderedDaily = [...daily.values()].sort((a, b) => a.key.localeCompare(b.key))
   for (const b of [...orderedDaily, ...weekly.values(), ...monthly.values(), ...yearly.values()])
     b.net = b.gross

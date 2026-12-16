@@ -32,6 +32,7 @@ function view(option: EChartsOption | null, rows: ChartRow[], reason = '当前�
 function axis(
   labels: string[],
   series: {
+    id?: string
     name: string
     data: (number | null)[]
     type?: 'line' | 'bar'
@@ -85,7 +86,7 @@ function axis(
       color:
         s.color ??
         (/收入|流入/.test(s.name) ? positive : /消费|支出|流出/.test(s.name) ? negative : undefined),
-      name: s.name,
+      id: s.id, name: s.name,
       type: s.type ?? 'bar',
       data: s.data,
       stack: s.stack,
@@ -213,11 +214,30 @@ function balanceRows(ledger: Ledger, filter: DateFilter): Analytics['rows'] {
     .filter(
       (tx) =>
         tx.currency === filter.currency &&
-        (!filter.from || tx.bookingDate >= filter.from) &&
-        (!filter.to || tx.bookingDate <= filter.to) &&
+                (!filter.to || tx.bookingDate <= filter.to) &&
         (!filter.accountIds.length || filter.accountIds.includes(tx.accountId)),
     )
     .map((tx) => ({ tx, annotation: undefined }))
+}
+function balanceTimeline(ledger: Ledger, filter: DateFilter) {
+  const balances = knownBalances(balanceRows(ledger, filter))
+  const dates = [...new Set([...balances.values()].flatMap(items => [...items.keys()]))].filter(date => !filter.from || date >= filter.from)
+  if (filter.from) dates.push(filter.from)
+  if (filter.to) dates.push(filter.to)
+  dates.sort()
+  const uniqueDates = [...new Set(dates)]
+  const carried = new Map<string, Map<string, { value: Decimal | null; asOf: string }>>()
+  for (const [id, observations] of balances) {
+    const ordered = [...observations].sort((a,b) => a[0].localeCompare(b[0]))
+    const byDate = new Map<string, { value: Decimal | null; asOf: string }>()
+    let index = 0, last: { value: Decimal | null; asOf: string } = { value: null, asOf: '' }
+    for (const date of uniqueDates) {
+      while (index < ordered.length && ordered[index]![0] <= date) { last = { value: ordered[index]![1], asOf: ordered[index]![0] }; index++ }
+      byDate.set(date, { ...last })
+    }
+    carried.set(id, byDate)
+  }
+  return { dates: uniqueDates, carried }
 }
 function monthlyCategory(analytics: Analytics, ledger: Ledger, percent: boolean, line = false): ChartView {
   const months = analytics.monthly.map((x) => x.key)
@@ -256,7 +276,7 @@ function monthlyCategory(analytics: Analytics, ledger: Ledger, percent: boolean,
   }))
   const rows = months.flatMap((m) =>
     visible.map((key) => ({
-      label: `${m} · ${categoryLabel(key, ledger.categories)}`,
+      key, label: `${m} · ${categoryLabel(key, ledger.categories)}`,
       value: n(byCategory.get(key)?.get(m) ?? new Decimal(0)),
     })),
   )
@@ -470,26 +490,16 @@ function rawChartDataset(
       )
     }
     case 'C11': {
-      const months = m.slice(-2).map((x) => x.key)
-      if (months.length < 2 || new Date(`${months[1]}-01T00:00:00Z`).getUTCFullYear() * 12 + new Date(`${months[1]}-01T00:00:00Z`).getUTCMonth() - (new Date(`${months[0]}-01T00:00:00Z`).getUTCFullYear() * 12 + new Date(`${months[0]}-01T00:00:00Z`).getUTCMonth()) !== 1) return { option: null, rows: [], reason: '需要两个相邻的可比较自然月' }
-      const days = Array.from({ length: 31 }, (_, i) => String(i + 1).padStart(2, '0'))
-      const series = months.map((month) => {
-        let total = new Decimal(0)
-        return {
-          name: month,
-          type: 'line' as const,
-          data: days.map((day) => {
-            const b = d.find((x) => x.key === `${month}-${day}`)
-            if (!b) return null
-            total = total.plus(b.net)
-            return b.covered ? n(total) : null
-          }),
-        }
-      })
-      const rows = months.flatMap((month) =>
-        d.filter((b) => b.key.startsWith(month)).map((b) => ({ label: b.key, value: n(b.net) })),
-      )
-      return view(axis(days, series), rows, '至少需要两个可比较月份')
+      const months = m.slice(-2).map(b => b.key)
+      if (months.length < 2) return { option:null,rows:[],reason:'需要两个相邻自然月' }
+      const monthLength = (month:string) => { const [year,number] = month.split('-').map(Number); return new Date(Date.UTC(year!,number!,0)).getUTCDate() }
+      const firstDay = filter.from?.startsWith(months[0]!) ? Number(filter.from.slice(8)) : 1
+      const lastDay = Math.min(...months.map(monthLength), filter.to?.startsWith(months[1]!) ? Number(filter.to.slice(8)) : 31)
+      if (firstDay > lastDay) return { option:null, rows:[],reason:'选中范围没有相同日序的可比较区间' }
+      const days = Array.from({ length:lastDay-firstDay+1 },(_,i)=>String(firstDay+i).padStart(2,'0'))
+      const series = months.map(month => { let total = new Decimal(0); return { name:month,type:'line' as const,data:days.map(day=> { total = total.plus(d.find(b=>b.key === `${month}-${day}`)?.gross ?? 0); return n(total) }) } })
+      const rows = days.map((day,index)=>({label:day,value:series[1]!.data[index]!,series:Object.fromEntries(series.map(item=>[item.name,item.data[index]!])),extra:`相同日序 ${firstDay}—${lastDay} 日；选中区间内已记录支出累计，非完整月`}))
+      return view(axis(days,series),rows)
     }
     case 'C12': {
       const year = y.at(-1)?.key ?? ''
@@ -523,7 +533,7 @@ function rawChartDataset(
     }
     case 'C15': {
       const rows = [...analytics.categories].map(([k, v]) => ({
-        label: categoryLabel(k, ledger.categories),
+        key:k, label: categoryLabel(k, ledger.categories),
         value: v.count,
         extra: `${n(v.amount)} ${filter.currency}`,
         color: categoryColor(k, ledger),
@@ -752,7 +762,7 @@ function rawChartDataset(
       const rows = analytics.balances
         .filter((x) => x.value !== null)
         .map((x) => ({
-          label: x.account.displayName,
+          key:x.account.accountId, label: x.account.displayName,
           value: n(moneyDecimal(x.value)),
           extra: `截至 ${x.date}`,
         }))
@@ -776,77 +786,20 @@ function rawChartDataset(
       )
     }
     case 'C36': {
-      const balances = knownBalances(balanceRows(ledger, filter))
-      const accountIds = ledger.accounts
-        .filter((a) => a.active && balances.has(a.accountId))
-        .map((a) => a.accountId)
-      const dates = [...new Set([...balances.values()].flatMap((items) => [...items.keys()]))].sort()
-      const series = accountIds.map((id) => ({
-        name: ledger.accounts.find((a) => a.accountId === id)?.displayName ?? id,
-        type: 'line' as const,
-        step: 'end' as const,
-        data: dates.map((date) => {
-          const value = balances.get(id)?.get(date)
-          return value ? n(value) : null
-        }),
-      }))
-      const rows = dates.flatMap((date) =>
-        accountIds.flatMap((id) => {
-          const value = balances.get(id)?.get(date)
-          return value === null || value === undefined
-            ? []
-            : [
-                {
-                  label: `${date} · ${ledger.accounts.find((a) => a.accountId === id)?.displayName ?? id}`,
-                  value: n(value),
-                },
-              ]
-        }),
-      )
-      return view(axis(dates, series), rows, '没有可按时间确定顺序的账户余额记录')
+      const { dates, carried } = balanceTimeline(ledger,filter)
+      const ids = [...carried.keys()]
+      const series = ids.map(id => ({ id, name: ledger.accounts.find(a => a.accountId === id)?.displayName ?? id, type:'line' as const, step:'end' as const, data: dates.map(date => { const value = carried.get(id)?.get(date)?.value; return value == null ? null : n(value) }) }))
+      const rows = dates.flatMap(date => ids.flatMap(id => { const observation = carried.get(id)?.get(date); return observation?.value == null ? [] : [{ key:id, label:`${date} · ${ledger.accounts.find(a => a.accountId === id)?.displayName ?? id}`, value:n(observation.value), extra:`截至最近记录 ${observation.asOf}；期间无新记录时沿用，不代表每日银行实测` }] }))
+      return view(axis(dates,series),rows,'没有可确定顺序的历史余额依据')
     }
     case 'C37': {
-      const balances = knownBalances(balanceRows(ledger, filter))
-      const relevantIds = new Set(
-        ledger.transactions.filter((tx) => tx.currency === filter.currency).map((tx) => tx.accountId),
-      )
-      const accounts = ledger.accounts.filter(
-        (a) =>
-          a.active &&
-          (relevantIds.has(a.accountId) ||
-            ledger.coverage.some(
-              (item) => item.accountId === a.accountId && item.currency === filter.currency,
-            )) &&
-          (!filter.accountIds.length || filter.accountIds.includes(a.accountId)),
-      )
-      const dates = [...new Set([...balances.values()].flatMap((items) => [...items.keys()]))].sort()
-      const rows = dates.flatMap((date) => {
-        const values = accounts.map((account) => {
-          const covered = ledger.coverage.some(
-            (item) =>
-              item.confirmed &&
-              item.accountId === account.accountId &&
-              item.currency === filter.currency &&
-              item.startDate <= date &&
-              date <= item.endDate,
-          )
-          return covered ? (balances.get(account.accountId)?.get(date) ?? null) : null
-        })
-        return accounts.length && values.every((value) => value !== null)
-          ? [{ label: date, value: n(values.reduce<Decimal>((sum, v) => sum.plus(v!), new Decimal(0))) }]
-          : []
+      const { dates, carried } = balanceTimeline(ledger,filter)
+      const ids = ledger.accounts.filter(a => (!filter.accountIds.length || filter.accountIds.includes(a.accountId)) && ledger.transactions.some(tx => tx.accountId === a.accountId && tx.currency === filter.currency)).map(a => a.accountId)
+      const rows = dates.flatMap(date => {
+        const observations = ids.map(id => carried.get(id)?.get(date))
+        return ids.length && observations.every(item => item?.value != null) ? [{ label:date, value:n(observations.reduce((sum,item) => sum.plus(item!.value!),new Decimal(0))), extra:`各账户截至最近记录合计；依据日期：${observations.map(item => item!.asOf).join('、')}` }] : []
       })
-      return view(
-        axis(dates, [
-          {
-            name: '同日确定余额合计',
-            type: 'line',
-            data: dates.map((date) => rows.find((row) => row.label === date)?.value ?? null),
-          },
-        ]),
-        rows,
-        '没有所有选中账户同日可确定余额的记录',
-      )
+      return view(axis(dates,[{ name:'截至最近记录余额合计',type:'line',step:'end',data:dates.map(date => rows.find(row => row.label === date)?.value ?? null) }]),rows,'部分账户缺少可信余额，不能计算合计')
     }
     case 'C38': {
       const rows = [...analytics.banks].map(([label, v]) => ({
@@ -874,7 +827,7 @@ function rawChartDataset(
     case 'C40': {
       const rows = [...analytics.revenueSources]
         .filter(([, v]) => v.gt(0))
-        .map(([k, v]) => ({ label: categoryLabel(k, ledger.categories), value: n(v) }))
+        .map(([k, v]) => ({ key:k, label: categoryLabel(k, ledger.categories), value: n(v) }))
       return view(pie(rows, '收入（正数）'), rows)
     }
     case 'C48': {
@@ -964,10 +917,18 @@ export function chartTransactions(selection: ChartSelection, analytics: Analytic
   if (['C30','C31','C32','C34'].includes(id)) return rows.filter(row => merchantKey(row) === label)
   if (id === 'C33') { const merchant = [...analytics.merchants].sort((a,b) => b[1].amount.comparedTo(a[1].amount))[0]?.[0]; return rows.filter(row => merchantKey(row) === merchant && row.tx.bookingDate.startsWith(date.slice(0,7))) }
   if (['C38','C39'].includes(id)) return rows.filter(row => (ledger.accounts.find(a => a.accountId === row.tx.accountId)?.bankName ?? '未知银行') === label)
-  if (id === 'C40') return rows.filter(row => categoryLabel(row.annotation?.categoryId ?? '未分类流入', ledger.categories) === label)
+  if (id === 'C40') return rows.filter(row => selection.key ? (row.annotation?.categoryId ?? '未分类流入') === selection.key : categoryLabel(row.annotation?.categoryId ?? '未分类流入', ledger.categories) === label)
   if (id === 'C48') return rows.filter(row => { const category = effectiveExpenseCategory(row.tx,row.annotation,ledger.categories,ledger.settings.ownerName); return (category === 'uncategorized' ? '待分类' : row.annotation?.classificationStatus === 'manual' ? '人工确认' : row.annotation?.classificationStatus === 'rule' ? '规则建议' : '待确认') === label })
   // Balance and coverage values are evidence metrics, not sums of transaction amounts.
   rows = analytics.rows
-  if (['C35','C36','C37'].includes(id)) return rows.filter(row => row.tx.balance && (id === 'C37' || ledger.accounts.find(a => a.accountId === row.tx.accountId)?.displayName === (seriesName || label)) && (!date || row.tx.bookingDate <= date))
+  if (['C35','C36','C37'].includes(id)) {
+    const accountIds = id === 'C37' ? analytics.balances.map(item=>item.account.accountId) : [id === 'C35' ? selection.key ?? ledger.accounts.find(a=>a.displayName === label)?.accountId : ledger.accounts.find(a=>a.accountId === selection.seriesId || a.displayName === seriesName || a.displayName === label.split(' · ')[1])?.accountId]
+    return accountIds.flatMap(accountId=>{
+      const candidates = ledger.transactions.filter(tx=>tx.accountId === accountId && tx.currency === (analytics.rows[0]?.tx.currency ?? analytics.balances[0]?.value?.currency) && tx.balance && (!date || tx.bookingDate <= date))
+      const lastDate = candidates.map(tx=>tx.bookingDate).sort().at(-1)
+      const last = latestBalanceTransaction(candidates.filter(tx=>tx.bookingDate === lastDate))
+      return last ? [{tx:last,annotation:ledger.annotations.find(a=>a.txId === last.txId)}] : []
+    })
+  }
   return []
 }

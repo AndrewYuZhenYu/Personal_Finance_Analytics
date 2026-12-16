@@ -45,7 +45,7 @@ function label(id: string) {
           {{ label(candidate.to.accountId) }}</strong
         ><span
           >{{ formatAmount(candidate.from.amount, candidate.from.currency, store.ledger.settings.privacy) }} ·
-          {{ candidate.reasons.join('；') }}</span
+          {{ store.ledger.settings.privacy ? '••••' : candidate.reasons.join('；') }}</span
         >
       </div>
       <button class="ghost" type="button" :disabled="saving" @click="link('transfer', [candidate.from.txId, candidate.to.txId])">
@@ -68,7 +68,7 @@ function label(id: string) {
           >{{
             formatAmount(candidate.refund.amount, candidate.refund.currency, store.ledger.settings.privacy)
           }}
-          · {{ candidate.reasons.join('；') }}</span
+          · {{ store.ledger.settings.privacy ? '••••' : candidate.reasons.join('；') }}</span
         >
       </div>
       <button
@@ -107,7 +107,7 @@ function label(id: string) {
             <td>{{ label(c.accountId) }}</td>
             <td>{{ c.previousId.slice(0, 8) }} → {{ c.currentId.slice(0, 8) }}</td>
             <td>{{ c.status }}</td>
-            <td>{{ c.status === 'difference' ? c.difference : '—' }}</td>
+            <td>{{ store.ledger.settings.privacy ? '••••' : c.status === 'difference' ? c.difference : '—' }}</td>
             <td>{{ c.reason }}</td>
           </tr>
         </tbody>

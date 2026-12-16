@@ -172,7 +172,7 @@ export function balanceChecks(ledger: Ledger): BalanceCheck[] {
         !prev.balance ||
         !current.balance ||
         !covered ||
-        (prev.bookingDate === current.bookingDate && (!prev.transactionTime || !current.transactionTime))
+        (prev.bookingDate === current.bookingDate && (!prev.transactionTime || !current.transactionTime || prev.transactionTime === current.transactionTime))
       ) {
         result.push({
           ...base,

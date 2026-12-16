@@ -13,7 +13,7 @@ scope.$libmupdf_wasm_Module = { locateFile: () => wasmUrl }
 const pending: MessageEvent[] = []
 scope.onmessage = (event) => { pending.push(event) }
 try {
-  const { HEADERS, rowValues } = await import('../vendor/bank_pdf_browser/index.mjs')
+  const { HEADERS, rowValues, convertBankPdfs, makeXlsx } = await import('../vendor/bank_pdf_browser/index.mjs')
   const nativePost = self.postMessage.bind(self) as unknown as (message: unknown, transfer: Transferable[]) => void
   self.postMessage = ((message: { type?: string; result?: { rows?: unknown[]; standardRows?: unknown[] } }, transfer?: Transferable[]) => {
     if (message.type === 'result' && message.result?.rows) {
@@ -26,8 +26,34 @@ try {
     nativePost(message, transfer ?? [])
   }) as typeof self.postMessage
   await import('../vendor/bank_pdf_browser/worker.mjs')
+  const { finish, newReport } = await import('../vendor/bank_pdf_browser/core.mjs')
   const originalHandler = scope.onmessage as ((event: MessageEvent) => void) | null
-  for (const event of pending) originalHandler?.(event)
+  let converting = false
+  scope.onmessage = async event => {
+    if (event.data.type !== 'convertCached') { originalHandler?.(event); return }
+    if (converting) { scope.postMessage({ type: 'error', error: '转换任务正在执行' }); return }
+    converting = true
+    try {
+      const inputs = event.data.inputs as { id: number; file: File; password?: string; cached?: Awaited<ReturnType<typeof convertBankPdfs>> }[]
+      const report = newReport(), files: unknown[][] = [], cachedResults: { id: number; result: Awaited<ReturnType<typeof convertBankPdfs>> }[] = []
+      const hashes = new Map<string, string>()
+      for (const [index, input] of inputs.entries()) {
+        const bytes = await input.file.arrayBuffer()
+        const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), b => b.toString(16).padStart(2,'0')).join('')
+        if (hashes.has(digest)) { report.exact_file_duplicates.push({ skipped: input.file.name, kept: hashes.get(digest) }); scope.postMessage({ type:'progress', progress:{ index, name:input.file.name, stage:'duplicate', page:0, pages:0 } }); continue }
+        const converted = input.cached ?? await convertBankPdfs([{ file: input.file, password: input.password }], { xlsx: false, onProgress: progress => scope.postMessage({ type:'progress', progress:{ ...progress, index } }) })
+        if (input.cached) scope.postMessage({ type:'progress', progress:{ index, name:input.file.name, stage:converted.report.files[0]?.status ?? 'ok', page:0,pages:0 } })
+        if (converted.report.files.every(file => ['ok','review'].includes(file.status))) { cachedResults.push({ id:input.id, result:converted }); hashes.set(digest,input.file.name) }
+        files.push(converted.rows)
+        report.files.push(...converted.report.files); report.issues.push(...converted.report.issues)
+      }
+      const result = finish(files,report,inputs.length)
+      const xlsx = result.rows.length ? makeXlsx(result.rows) : null
+      scope.postMessage({ type:'result', result:{ ...result, xlsx, cachedResults } })
+    } catch { scope.postMessage({ type:'error', error:'转换或结果组装失败，请重试；已完成结果保留' }) }
+    finally { converting = false }
+  }
+  for (const event of pending) (scope.onmessage as ((event: MessageEvent) => void) | null)?.(event)
 } catch {
   scope.onmessage = null
   scope.postMessage({ type: 'init_error', error: 'PDF 解析模块加载失败，请刷新页面后重试。' })

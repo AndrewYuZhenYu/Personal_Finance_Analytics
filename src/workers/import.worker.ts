@@ -1,5 +1,5 @@
 import type ExcelJS from 'exceljs'
-import { parseWorkbook, readWorkbook, type ImportPreview } from '../domain/import'
+import { attachAccountDigests, parseWorkbook, readWorkbook, type ImportPreview } from '../domain/import'
 import type { Ledger } from '../domain/types'
 
 let workbook: ExcelJS.Workbook | null = null,
@@ -16,7 +16,7 @@ function headers(sheet: string) {
     label: ws.getRow(1).getCell(i + 1).text,
   }))
 }
-function parse(sheet: string, mapping: Record<string, number>, requestId: number) {
+async function parse(sheet: string, mapping: Record<string, number>, requestId: number) {
   if (!workbook) throw new Error('工作簿未读取')
   postMessage({
     requestId, kind: 'stage',
@@ -27,6 +27,7 @@ function parse(sheet: string, mapping: Record<string, number>, requestId: number
   const preview: ImportPreview = parseWorkbook(workbook, fileHash, ledger, sheet, mapping, (current, total) =>
     postMessage({ requestId, kind: 'progress', current, total }),
   )
+  await attachAccountDigests(preview, ledger)
   preview.fileName = fileName
   postMessage({ requestId, kind: 'result', preview, headers: headers(sheet) })
 }
@@ -41,10 +42,10 @@ self.onmessage = async (event: MessageEvent<Start | Parse>) => {
       workbook = result.workbook
       fileHash = result.fileHash
       const sheet = workbook.getWorksheet('交易总表') ? '交易总表' : (workbook.worksheets[0]?.name ?? '')
-      parse(sheet, {}, requestId)
+      await parse(sheet, {}, requestId)
     } else {
       ledger = event.data.ledger
-      parse(event.data.sheet, event.data.mapping, requestId)
+      await parse(event.data.sheet, event.data.mapping, requestId)
     }
   } catch (error) {
     postMessage({ requestId, kind: 'error', message: error instanceof Error ? error.message : '导入解析失败' })

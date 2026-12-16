@@ -1,7 +1,7 @@
 import { moneyDecimal } from './money'
 import type { Annotation, Category, Transaction } from './types'
 
-const normalizeName = (value: string) => value.normalize('NFKC').trim()
+const normalizeName = (value: string) => value.normalize('NFKC').replace(/\s+/g,'').trim()
 export function isOwnTransfer(tx: Transaction, ownerName = ''): boolean {
   const owner = normalizeName(ownerName)
   if (!owner) return false

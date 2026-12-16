@@ -11,11 +11,18 @@ export function latestBalanceTransaction(rows: Transaction[]): Transaction | nul
     const ordered = [...hits].sort((a, b) => b.transactionTime!.localeCompare(a.transactionTime!))
     if (ordered[0].transactionTime !== ordered[1].transactionTime) return ordered[0]
   }
-  const endpoints = hits.filter((row) =>
-    !hits.some((next) =>
-      next !== row &&
-      moneyDecimal(next.balance).eq(moneyDecimal(row.balance).plus(moneyDecimal(next.amount))),
-    ),
-  )
-  return endpoints.length === 1 ? endpoints[0] : null
+  const canFollow = (row: Transaction, next: Transaction) => row !== next &&
+    !(row.transactionTime && next.transactionTime && row.transactionTime > next.transactionTime) &&
+    moneyDecimal(next.balance).eq(moneyDecimal(row.balance).plus(moneyDecimal(next.amount)))
+  const starts = hits.filter(row => !hits.some(previous => canFollow(previous, row)))
+  if (starts.length !== 1) return null
+  const visited = new Set<string>(), ordered: Transaction[] = []
+  let current: Transaction | undefined = starts[0]
+  while (current) {
+    visited.add(current.txId); ordered.push(current)
+    const successors: Transaction[] = hits.filter(next => !visited.has(next.txId) && canFollow(current!, next))
+    if (successors.length > 1) return null
+    current = successors[0]
+  }
+  return ordered.length === hits.length ? ordered.at(-1)! : null
 }

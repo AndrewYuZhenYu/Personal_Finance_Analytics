@@ -1,7 +1,7 @@
 import { deriveTransactionFacts } from './transactionFacts'
 import { CATEGORIES, classifyBatch, merchantIdentity, type Classification, type ClassifierInput } from '../vendor/finance_classification/classifier.mjs'
 import { moneyDecimal } from './money'
-import type { Account, Annotation, Category, Rule, Transaction } from './types'
+import type { Account, Annotation, Category, Ledger, Rule, Transaction } from './types'
 
 const expenseIds = new Set(CATEGORIES.map((item) => item.id))
 const colors: Record<string, string> = {
@@ -83,4 +83,24 @@ export function categoryName(id: string | null, categories: Category[]): string 
 export function parentCategory(id: string | null, categories: Category[]): string {
   const item = categories.find((category) => category.categoryId === id)
   return item?.parentId ?? id ?? 'uncategorized'
+}
+
+export function prepareUserRule(input: Omit<Rule,'ruleId'|'version'|'createdAt'|'updatedAt'>, existing: Rule[], newId: string): Rule {
+  const value = input.field === 'merchantKey' ? normalizeMerchantRule(input.value) : input.value.trim()
+  if (!value) throw new Error('需要明确商户或匹配文字，不能只用支付机构建立规则')
+  const operator = input.field === 'merchantKey' ? 'exact' : input.operator
+  const previous = existing.find(rule => rule.field === input.field && rule.operator === operator && rule.value.toLowerCase() === value.toLowerCase())
+  const now = new Date().toISOString()
+  return { ...input, nature:'expense', value, operator, ruleId:previous?.ruleId ?? newId, version:(previous?.version ?? 0)+1, createdAt:previous?.createdAt ?? now, updatedAt:now }
+}
+export function planRuleChanges(ledger: Ledger, rules = ledger.rules): {next:Annotation; expectedRevision:number}[] {
+  const predictions = classifyMany(ledger.transactions,ledger.accounts,rules,ledger.categories,ledger.settings.ownerName)
+  const annotations = new Map(ledger.annotations.map(a=>[a.txId,a]))
+  return ledger.transactions.flatMap((tx,index)=>{
+    const old = annotations.get(tx.txId), facts = deriveTransactionFacts(tx,ledger.settings.ownerName)
+    if (old?.manualLocked || !facts.included || facts.direction !== 'outflow') return []
+    const next: Annotation = {...predictions[index]!,userNote:old?.userNote ?? '',tags:old?.tags ?? [],revision:(old?.revision ?? 0)+1}
+    if (old && Object.keys(next).filter(key=>!['updatedAt','revision'].includes(key)).every(key=>JSON.stringify(old[key as keyof Annotation]) === JSON.stringify(next[key as keyof Annotation]))) return []
+    return [{next,expectedRevision:old?.revision ?? 0}]
+  })
 }

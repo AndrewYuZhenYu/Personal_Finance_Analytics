@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { deriveTransactionFacts, needsExpenseCategory } from './domain/transactionFacts'
-import { computed, defineAsyncComponent, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, nextTick, ref, watch } from 'vue'
 import Decimal from 'decimal.js'
-import { matchesExpenseRule } from './domain/categories'
+import { prepareUserRule, planRuleChanges } from './domain/categories'
 import {
   LayoutDashboard,
   ChartNoAxesCombined,
@@ -212,9 +212,13 @@ const drawerEligible = computed(() => {
   const facts = deriveTransactionFacts(drawerTx.value, store.ledger.settings.ownerName)
   return facts.included && facts.direction === 'outflow'
 })
-const rulePreview = computed(() => store.ledger.transactions.filter(tx =>
-  matchesExpenseRule(tx, { field: ruleField.value, operator: ruleField.value === 'merchantKey' ? 'exact' : 'includes', value: ruleValue.value }, store.ledger.accounts, store.ledger.settings.ownerName) &&
-  !store.ledger.annotations.find(a => a.txId === tx.txId)?.manualLocked).length)
+const rulePreview = computed(() => {
+  try {
+    if (!ruleCategory.value) return 0
+    const rule = prepareUserRule({ enabled:true,priority:rulePriority.value,field:ruleField.value,operator:ruleField.value === 'merchantKey' ? 'exact' : 'includes',value:ruleValue.value,nature:'expense',categoryId:ruleCategory.value },store.ledger.rules,'preview-rule')
+    return planRuleChanges(store.ledger,[...store.ledger.rules.filter(item=>item.ruleId !== rule.ruleId),rule]).filter(change=>change.next.ruleId === rule.ruleId).length
+  } catch { return 0 }
+})
 const bulkSaving = ref(false), ruleSaving = ref(false), txSaving = ref(false)
 const merchantSaving = ref<Record<string, boolean>>({}), merchantErrors = ref<Record<string, string>>({})
 const newCategoryName = ref(''), newCategorySaving = ref(false)
@@ -261,6 +265,27 @@ watch(() => [store.mode, store.cloudUid], () => {
   checked.value = []; drawerTx.value = null; merchantOrder.clear()
   merchantCategory.value = {}; merchantRemember.value = {}; merchantErrors.value = {}
 })
+let dialogReturnFocus: HTMLElement | null = null
+watch([drawerTx, drillLabel], async () => {
+  const open = !!drawerTx.value || !!drillLabel.value
+  if (open) {
+    if (!dialogReturnFocus) dialogReturnFocus = document.activeElement as HTMLElement | null
+    await nextTick()
+    document.querySelector<HTMLElement>('.detail-drawer button')?.focus()
+  } else { dialogReturnFocus?.focus(); dialogReturnFocus = null }
+})
+function dialogKeyboard(event: KeyboardEvent) {
+  if (!drawerTx.value && !drillLabel.value) return
+  if (event.key === 'Escape') { drawerTx.value = null; drillLabel.value = ''; return }
+  if (event.key !== 'Tab') return
+  const items = [...document.querySelectorAll<HTMLElement>('.detail-drawer button:not(:disabled), .detail-drawer input:not(:disabled), .detail-drawer select:not(:disabled), .detail-drawer textarea:not(:disabled), .detail-drawer [tabindex="0"]')].filter(item=>item.offsetParent !== null)
+  const first = items[0], last = items.at(-1)
+  if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus() }
+  else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus() }
+}
+onMounted(()=>document.addEventListener('keydown',dialogKeyboard))
+onBeforeUnmount(()=>document.removeEventListener('keydown',dialogKeyboard))
+watch(()=>store.sessionVersion,()=>{ checked.value=[];pendingChecked.value=[];drawerTx.value=null;drillLabel.value='';restorePlan.value=null;restoreFile.value=null;pendingCategory.value='';pendingPage.value=1;qualityPage.value=1;store.filter.search='';store.filter.categoryId='';store.filter.merchant='';store.filter.direction='' })
 onMounted(() => {
   document.documentElement.dataset.theme = store.ledger.settings.theme
   void store.restoreCloudSession()
@@ -387,7 +412,9 @@ async function applyBulk() {
   finally { bulkSaving.value = false }
 }
 async function saveRule() {
-  if (!ruleValue.value.trim()) return
+  if (!ruleValue.value.trim() || ruleSaving.value) return
+  const count = rulePreview.value
+  ruleSaving.value = true
   try {
     if (!ruleCategory.value)
       throw new Error('标准化商户规则必须选择一项支出类别')
@@ -400,11 +427,11 @@ async function saveRule() {
       nature: 'expense',
       categoryId: ruleCategory.value || null,
     })
-    feedback.value = `规则已保存，预计可影响 ${rulePreview.value} 笔未锁定记录。点击“应用规则”后生效。`
+    feedback.value = `规则已保存，按当前优先级预计更新 ${count} 笔未锁定记录。点击“应用规则”后生效。`
     ruleValue.value = ''
   } catch (error) {
     feedback.value = error instanceof Error ? error.message : '规则保存失败'
-  }
+  } finally { ruleSaving.value = false }
 }
 async function confirmMerchant(key: string) {
   if (merchantSaving.value[key]) return
@@ -1073,7 +1100,7 @@ function openDrillTransaction(tx: Transaction) {
                 ><Search :size="17" /><input
                   v-model="store.filter.search"
                   placeholder="搜索摘要、对手或备注" /></label
-              ><select v-model="store.filter.direction" aria-label="筛选资金方向">
+              ><span v-if="store.filter.merchant">商户：{{ store.ledger.settings.privacy ? '••••' : store.filter.merchant }}<button type="button" @click="store.filter.merchant = ''">清除商户条件</button></span><select v-model="store.filter.direction" aria-label="筛选资金方向">
                 <option value="">全部方向</option>
                 <option value="inflow">入账（非本人）</option>
                 <option value="outflow">出账（非本人）</option>
@@ -1373,7 +1400,7 @@ function openDrillTransaction(tx: Transaction) {
               </div>
               <p class="muted">预览：匹配 {{ rulePreview }} 笔未人工锁定记录。规则只在确认应用后重算。</p>
               <div class="button-row">
-                <button class="primary" type="button" @click="saveRule">保存规则</button
+                <button class="primary" type="button" :disabled="ruleSaving" @click="saveRule">保存规则</button
                 ><button class="ghost" type="button" :disabled="ruleSaving" @click="applyRulesAndNotify">{{ ruleSaving ? '正在保存…' : '应用全部规则' }}</button>
               </div>
               <div class="table-scroll">
@@ -1644,7 +1671,7 @@ function openDrillTransaction(tx: Transaction) {
               </option>
             </select></label
           ><label
-            >我的备注<textarea
+            >我的备注<textarea v-if="!store.ledger.settings.privacy"
               v-model="editNote"
               rows="3"
               placeholder="与银行原始备注分开保存"

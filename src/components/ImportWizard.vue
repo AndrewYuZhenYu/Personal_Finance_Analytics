@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import Decimal from 'decimal.js'
-import { STANDARD_HEADERS, bindPreviewAccount, buildImportPreview, type StandardRecord, type ImportPreview } from '../domain/import'
+import { STANDARD_HEADERS, bindPreviewAccount, attachAccountDigests, buildImportPreview, type StandardRecord, type ImportPreview } from '../domain/import'
 import { moneyDecimal, formatAmount } from '../domain/money'
 import { useLedgerStore } from '../stores/ledger'
 
@@ -209,7 +209,13 @@ async function importStructuredRows(records: StandardRecord[], sourceHash: strin
   resetWizard()
   generated.value = true
   fileHash.value = sourceHash
-  preview.value = buildImportPreview(records, sourceHash, store.ledger)
+  loading.value = true
+  const targetLedger = store.ledger, targetSession = store.sessionVersion
+  try {
+    const prepared = await attachAccountDigests(buildImportPreview(records, sourceHash, targetLedger),targetLedger)
+    if (targetSession !== store.sessionVersion || store.ledger !== targetLedger) return '账本已切换，请重新预检'
+    preview.value = prepared
+  } finally { loading.value = false }
   preview.value.fileName = 'PDF结构化流水'
   step.value = 2
   const ready = preview.value.rows.every(row => row.status === 'new' || row.status === 'duplicate') && !preview.value.headerWarnings.length
@@ -278,16 +284,16 @@ async function commit() {
     <div class="section-heading">
       <div>
         <span class="eyebrow">IMPORT STUDIO</span>
-        <h2>导入银行流水</h2>
-        <p>在浏览器本地读取 Bank PDF to Excel v2.4 的 XLSX；导入前逐项预检。</p>
+        <h2>{{ generated ? '导入预检与确认' : 'Excel 流水导入' }}</h2>
+        <p>{{ generated ? 'PDF结构化结果直接预检，无需重新读取Excel。' : '读取标准XLSX，共用账户、去重、分类和入库流程。' }}</p>
       </div>
-      <span class="step-indicator">{{ Math.min(step + 1, 4) }} / 4</span>
+      <span v-if="!generated" class="step-indicator">{{ Math.min(step + 1, 4) }} / 4</span>
     </div>
     <div v-if="store.mode === 'demo'" class="notice">
       演示模式与真实账本隔离。请先在顶部切换为“本地账本”再导入。
     </div>
     <div v-else>
-      <div class="steps">
+      <div v-if="!generated" class="steps">
         <span :class="{ active: step === 0 }">1 选择文件</span
         ><span :class="{ active: step === 1 }">2 结构与账户</span
         ><span :class="{ active: step === 2 }">3 去重与预览</span
@@ -304,7 +310,7 @@ async function commit() {
         <p>可一次选择多个文件；单个文件上限 15 MB / 50,000 行。</p>
         <input aria-label="选择 XLSX 文件" type="file" multiple accept=".xlsx" @change="selectFiles" />
         <div v-if="files.length" class="file-list">
-          <span v-for="f in files" :key="f.name">{{ f.name }}</span>
+          <span v-for="f in files" :key="f.name">{{ store.ledger.settings.privacy ? '••••.xlsx' : f.name }}</span>
         </div>
         <button class="primary" type="button" :disabled="!files.length || loading" @click="readCurrent">
           {{ loading ? '正在读取…' : '开始预检' }}

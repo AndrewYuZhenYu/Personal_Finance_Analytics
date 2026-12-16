@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
-import { classifyMany, merchantKeyFor, normalizeMerchantRule } from '../domain/categories'
+import { classifyMany, merchantKeyFor, prepareUserRule, planRuleChanges } from '../domain/categories'
 import { deriveTransactionFacts, needsExpenseCategory } from '../domain/transactionFacts'
 import { aggregate } from '../domain/analytics'
 import {
@@ -43,13 +43,15 @@ export const useLedgerStore = defineStore('ledger', () => {
     merchant: '',
     search: '',
   })
-  let session = 0
+  let session = 0, metadataTasks = 0
+  const sessionVersion = ref(0)
   const annotationTasks = new Set<string>()
   let deferredAnnotations: Annotation[] | null = null
   const analytics = computed(() => aggregate(ledger.value, filter.value))
   async function switchMode(next: 'guest' | 'demo' | 'local') {
-    if (importing.value) throw new Error('入库进行中，请等待完成后切换账本')
+    if (importing.value || metadataTasks || annotationTasks.size) throw new Error('有写入正在进行，请完成后切换账本')
     session++
+    sessionVersion.value = session
     deferredAnnotations = null
     busy.value = true
     error.value = ''
@@ -70,9 +72,10 @@ export const useLedgerStore = defineStore('ledger', () => {
     }
   }
   async function enterCloud(uid: string, next: Ledger) {
-    if (importing.value) throw new Error('入库进行中，请等待完成后切换账本')
+    if (importing.value || metadataTasks || annotationTasks.size) throw new Error('有写入正在进行，请完成后切换账本')
     const { watchCloud } = await import('../repositories/cloud')
     session++
+    sessionVersion.value = session
     deferredAnnotations = null
     cloudStop?.()
     cloudUid.value = uid
@@ -126,11 +129,15 @@ export const useLedgerStore = defineStore('ledger', () => {
     }
   }
   async function persist() {
-    if (mode.value === 'local') await saveLocal(ledger.value)
-    if (mode.value === 'cloud' && cloudUid.value) {
-      const { saveCloudMetadata } = await import('../repositories/cloud')
-      await saveCloudMetadata(cloudUid.value, ledger.value)
-    }
+    const target = ledger.value, targetMode = mode.value, uid = cloudUid.value
+    metadataTasks++
+    try {
+      if (targetMode === 'local') await saveLocal(target)
+      if (targetMode === 'cloud' && uid) {
+        const { saveCloudMetadata } = await import('../repositories/cloud')
+        await saveCloudMetadata(uid,target)
+      }
+    } finally { metadataTasks-- }
   }
   async function commitImport(preview: ImportPreview, onProgress?: (completed: number, total: number) => void) {
     if (mode.value === 'demo') throw new Error('演示模式不接收真实流水，请切换本地账本')
@@ -273,22 +280,10 @@ export const useLedgerStore = defineStore('ledger', () => {
     return applyCategoryBatch(ids, categoryId)
   }
   async function addRule(rule: Omit<Rule, 'ruleId' | 'version' | 'createdAt' | 'updatedAt'>) {
-    const at = new Date().toISOString()
     if (!rule.categoryId) throw new Error('请选择支出类别')
     validateExpenseCategory(rule.categoryId)
-    const value = rule.field === 'merchantKey' ? normalizeMerchantRule(rule.value) : rule.value.trim()
-    if (!value) throw new Error('需要可辨认的商户名称，不能只用支付机构名称建立规则')
-    const previous = ledger.value.rules.find(item => item.field === rule.field && item.operator === (rule.field === 'merchantKey' ? 'exact' : rule.operator) && item.value.toLowerCase() === value.toLowerCase())
-    const next: Rule = {
-      ...rule,
-      nature: 'expense',
-      operator: rule.field === 'merchantKey' ? 'exact' : rule.operator,
-      value,
-      ruleId: previous?.ruleId ?? crypto.randomUUID(),
-      version: (previous?.version ?? 0) + 1,
-      createdAt: at,
-      updatedAt: at,
-    }
+    const next = prepareUserRule(rule,ledger.value.rules,crypto.randomUUID())
+    const previous = ledger.value.rules.find(item=>item.ruleId === next.ruleId)
     ledger.value.rules = [...ledger.value.rules.filter(item => item.ruleId !== next.ruleId), next]
     try { await persist() } catch (error) {
       ledger.value.rules = ledger.value.rules.filter((item) => item.ruleId !== next.ruleId)
@@ -297,18 +292,9 @@ export const useLedgerStore = defineStore('ledger', () => {
     }
   }
   async function applyRules() {
-    const predictions = classifyMany(ledger.value.transactions, ledger.value.accounts, ledger.value.rules, ledger.value.categories, ledger.value.settings.ownerName)
-    const annotations = new Map(ledger.value.annotations.map(a => [a.txId, a]))
-    const changes: { next: Annotation; expectedRevision: number }[] = []
-    for (const [index, tx] of ledger.value.transactions.entries()) {
-      const a = annotations.get(tx.txId), facts = deriveTransactionFacts(tx, ledger.value.settings.ownerName)
-      if (a?.manualLocked || !facts.included || facts.direction !== 'outflow') continue
-      const result: Annotation = { ...predictions[index]!, userNote: a?.userNote ?? '', tags: a?.tags ?? [], revision: (a?.revision ?? 0) + 1 }
-      if (a && Object.keys(result).filter(key => !['updatedAt', 'revision'].includes(key)).every(key => JSON.stringify(a[key as keyof Annotation]) === JSON.stringify(result[key as keyof Annotation]))) continue
-      changes.push({ next: result, expectedRevision: a?.revision ?? 0 })
-    }
-    return saveAnnotationChanges(changes)
+    return saveAnnotationChanges(planRuleChanges(ledger.value))
   }
+
   async function confirmMerchantGroup(merchantKey: string, categoryId: string, remember: boolean, ids: string[]) {
     validateExpenseCategory(categoryId)
     const selectedIds = new Set(ids)
@@ -532,6 +518,7 @@ export const useLedgerStore = defineStore('ledger', () => {
     cloudUid,
     cloudStatus,
     cloudLastSync,
+    sessionVersion,
     ledger,
     busy,
     importing,
