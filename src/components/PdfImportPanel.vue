@@ -43,6 +43,7 @@ let serial = 0
 let probeWorker: Worker | null = null
 let convertWorker: Worker | null = null
 let probeTimer: ReturnType<typeof setTimeout> | null = null
+let convertTimer: ReturnType<typeof setTimeout> | null = null
 function stopProbeWorker() {
   probeWorker?.terminate()
   probeWorker = null
@@ -136,9 +137,19 @@ function clearFiles() {
   message.value = '文件列表已清空。'
 }
 function stopConversion() {
+  if (convertTimer) clearTimeout(convertTimer)
+  convertTimer = null
   convertWorker?.terminate()
   convertWorker = null
   busy.value = false
+}
+function armConversionTimeout(worker: Worker) {
+  if (convertTimer) clearTimeout(convertTimer)
+  convertTimer = setTimeout(() => {
+    if (convertWorker !== worker) return
+    stopConversion()
+    message.value = `PDF 转换超过 60 秒没有进度（${progressText.value || '模块初始化'}）。请重新转换；若仍失败，请提供浏览器控制台错误及脱敏样本。`
+  }, 60000)
 }
 function cancelConversion() {
   stopConversion()
@@ -197,10 +208,14 @@ function startConversion() {
   }
   convertWorker = worker
   busy.value = true
+  progressText.value = '正在初始化 PDF 解析模块'
+  progressPercent.value = 0
+  armConversionTimeout(worker)
   worker.onmessage = (event: MessageEvent<PdfMessage>) => {
     if (convertWorker !== worker) return
     const data = event.data
     if (data.type === 'progress' && data.progress) {
+      armConversionTimeout(worker)
       const progress = data.progress
       const entry = batch[progress.index]
       if (entry) {
