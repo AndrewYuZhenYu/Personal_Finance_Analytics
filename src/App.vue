@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { deriveTransactionFacts, effectiveExpenseCategory, needsExpenseCategory } from './domain/transactionFacts'
+import { deriveTransactionFacts, effectiveExpenseCategory, needsExpenseCategory, summarizeOwnTransfers, transactionCategoryLabel } from './domain/transactionFacts'
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, nextTick, ref, watch } from 'vue'
 import Decimal from 'decimal.js'
 import { prepareUserRule, planRuleChanges } from './domain/categories'
@@ -150,6 +150,7 @@ const classificationExpenseRows = computed(()=>{
   return store.ledger.transactions.filter(tx=>{ const facts = deriveTransactionFacts(tx,store.ledger.settings.ownerName); return tx.currency === classificationCurrency.value && facts.included && facts.direction === 'outflow' }).map(tx=>({tx,annotation:annotations.get(tx.txId)}))
 })
 const classifiedRows = computed(()=>classificationExpenseRows.value.filter(row=>effectiveExpenseCategory(row.tx,row.annotation,store.ledger.categories,store.ledger.settings.ownerName) !== 'uncategorized'))
+const ownAssetAdjustments = computed(()=>summarizeOwnTransfers(store.ledger.transactions,store.ledger.settings.ownerName,classificationCurrency.value))
 const scopedPendingRows = computed(() => pendingRows.value.filter(({ tx }) => tx.currency === classificationCurrency.value))
 const pendingAmount = computed(() => scopedPendingRows.value.reduce((sum, { tx }) => sum.plus(moneyDecimal(tx.amount).abs()), new Decimal(0)))
 const filteredPendingRows = computed(() => (classificationView.value === 'pending' ? scopedPendingRows.value : classifiedRows.value.filter(row=>classificationView.value === 'all' || row.annotation?.classificationStatus === classificationView.value)).filter(({ tx, annotation }) =>
@@ -316,15 +317,21 @@ function amount(v: Parameters<typeof formatAmount>[0], currency = store.filter.c
 }
 const ownerNameDraft = ref('')
 const ownerNameSaving = ref(false)
-async function saveOwnerName() {
-  const name = ownerNameDraft.value.trim().normalize('NFKC')
-  if (name.length > 80) { feedback.value = '本人姓名不能超过80字'; return }
-  const settings = store.ledger.settings
-  const oldName = settings.ownerName
+async function saveOwnerName(candidate = ownerNameDraft.value) {
+  if (ownerNameSaving.value || store.ownerIdentitySaving) return
   ownerNameSaving.value = true
-  try { await store.updateSettings({ownerName:name}); feedback.value = '本人姓名已保存'; ownerNameDraft.value = '' }
-  catch (e) { if (oldName === undefined) delete settings.ownerName; else settings.ownerName = oldName; feedback.value = e instanceof Error ? e.message : '保存失败' }
+  try {
+    const result = await store.setOwnerIdentity(candidate)
+    feedback.value = result.synced ? '本人身份已保存；全部同名互转已排除收支并移出消费待分类。' : '本机排除已生效，身份尚未同步到账本；请查看身份状态并重试。'
+    ownerNameDraft.value = ''
+    checked.value = []; pendingChecked.value = []
+  } catch (error) { feedback.value = error instanceof Error ? error.message : '本人身份保存失败' }
   finally { ownerNameSaving.value = false }
+}
+async function identifyMerchantAsOwner(name:string) {
+  const matched = summarizeOwnTransfers(store.ledger.transactions,name)
+  if (!matched.count) { feedback.value = '此商户显示名未匹配原始对手姓名，请打开交易核对后在本人姓名中填写真实户名。'; return }
+  await saveOwnerName(name)
 }
 function setPreset(value: string) {
   preset.value = value
@@ -448,6 +455,7 @@ async function saveRule() {
   } finally { ruleSaving.value = false }
 }
 async function confirmMerchant(key: string) {
+  if (merchantCategory.value[key] === '__own_transfer__') { await identifyMerchantAsOwner(key); return }
   if (merchantSaving.value[key]) return
   const groupIds = pendingMerchantGroups.value.find(group => group.key === key)?.ids ?? []
   const ids = groupIds.filter(id=>!merchantExcluded.value.includes(id))
@@ -692,6 +700,7 @@ function openDrillTransaction(tx: Transaction) {
           </div>
         </div>
         <p v-if="!store.ledger.settings.ownerName" role="status" class="muted">尚未配置本人姓名，当前收支未排除本人互转。请到设置填写户名并保存。</p>
+        <p v-if="store.ledger.settings.ownerName && (store.ownerIdentityStatus === 'local-only' || store.ownerIdentityStatus === 'conflict')" class="notice warning" role="status">本人互转排除已在本机生效；身份尚未同步到账本。{{ store.ownerIdentityError }}</p>
         <section v-if="!['data', 'settings', 'classification'].includes(page)" class="filter-panel">
           <div class="filter-top">
             <div class="filter-title"><ListFilter :size="17" /> 全局筛选 <span>所有图表与明细共用</span></div>
@@ -773,7 +782,7 @@ function openDrillTransaction(tx: Transaction) {
             </div>
             <div class="kpi-card">
               <span>交易笔数</span><strong>{{ store.analytics.rows.length }} 笔</strong
-              ><small>其中 {{ store.analytics.excludedTransferCount }} 笔本人互转不计收支</small>
+              ><small>其中 {{ store.analytics.excludedTransferCount }} 笔个人资产调整（本人互转）不计收支</small>
             </div>
             <div class="kpi-card">
               <span>结余</span><strong>{{ amount(store.analytics.surplus) }}</strong
@@ -837,7 +846,7 @@ function openDrillTransaction(tx: Transaction) {
                     }}</strong
                     ><small
                       >{{ row.tx.bookingDate }} ·
-                      {{ categoryName(row.annotation?.categoryId ?? null, store.ledger.categories) }}</small
+                      {{ transactionCategoryLabel(row.tx,row.annotation,store.ledger.categories,store.ledger.settings.ownerName) }}</small
                     ></span
                   ><span
                     class="mini-amount"
@@ -1086,10 +1095,10 @@ function openDrillTransaction(tx: Transaction) {
                 <option value="">全部方向</option>
                 <option value="inflow">入账（非本人）</option>
                 <option value="outflow">出账（非本人）</option>
-                <option value="own">本人互转</option>
+                <option value="own">个人资产调整（本人互转）</option>
                 <option value="zero">零金额</option></select
               ><select v-model="store.filter.categoryId" aria-label="筛选分类">
-                <option value="">全部分类</option>
+                <option value="">全部分类</option><option value="__own_transfer__">个人资产调整（本人互转）</option><option value="uncategorized">支出待分类</option>
                 <option v-for="c in categoryOptions" :key="c.categoryId" :value="c.categoryId">
                   {{ c.name }}
                 </option></select
@@ -1147,10 +1156,10 @@ function openDrillTransaction(tx: Transaction) {
                       }}</small>
                     </td>
                     <td>
-                      <span class="nature-badge" :class="row.annotation?.nature">{{
-                        deriveTransactionFacts(row.tx, store.ledger.settings.ownerName).ownTransfer ? '本人互转' : moneyDecimal(row.tx.amount).gt(0) ? '入账' : moneyDecimal(row.tx.amount).lt(0) ? '出账' : '零金额'
+                      <span class="nature-badge" :class="deriveTransactionFacts(row.tx,store.ledger.settings.ownerName).ownTransfer ? 'internal_transfer' : moneyDecimal(row.tx.amount).gt(0) ? 'income' : 'expense'">{{
+                        deriveTransactionFacts(row.tx, store.ledger.settings.ownerName).ownTransfer ? '个人资产调整（本人互转）' : moneyDecimal(row.tx.amount).gt(0) ? '入账' : moneyDecimal(row.tx.amount).lt(0) ? '出账' : '零金额'
                       }}</span><small>{{
-                        categoryName(row.annotation?.categoryId ?? null, store.ledger.categories)
+                        transactionCategoryLabel(row.tx,row.annotation,store.ledger.categories,store.ledger.settings.ownerName)
                       }}</small>
                     </td>
                     <td class="numeric" :class="moneyDecimal(row.tx.amount).gte(0) ? 'positive' : 'negative'">
@@ -1265,6 +1274,15 @@ function openDrillTransaction(tx: Transaction) {
                 <p>人工确认始终优先于自动规则。</p>
               </div>
             </div>
+            <section class="notice" :class="{ warning: !store.ledger.settings.ownerName || store.ownerIdentityStatus === 'local-only' || store.ownerIdentityStatus === 'conflict' }">
+              <h3>个人资产调整（本人互转）</h3>
+              <p v-if="store.ledger.settings.ownerName">本人姓名：{{ store.ledger.settings.privacy ? '••••' : store.ledger.settings.ownerName }}。同名互转自动排除收入和支出，不需要消费分类；历史误分类不改变排除结果。</p>
+              <p v-else>尚未确认本人姓名，因此当前收支仍可能包含本人互转。可填写姓名，或直接点击本人同名组旁的“这是我本人”。</p>
+              <div class="button-row"><input v-model="ownerNameDraft" maxlength="80" placeholder="本人真实户名" :disabled="ownerNameSaving || store.ownerIdentitySaving" /><button type="button" :disabled="!ownerNameDraft.trim() || ownerNameSaving || store.ownerIdentitySaving" @click="saveOwnerName()">{{ store.ownerIdentitySaving ? '本机已生效，正在保存…' : '保存本人身份并排除同名互转' }}</button></div>
+              <p v-if="store.ledger.settings.ownerName">全账本当前币种 {{ classificationCurrency }}：已排除 {{ ownAssetAdjustments.count }} 笔；转入 {{ ownAssetAdjustments.inflowCount }} 笔 {{ amount(ownAssetAdjustments.inflow,classificationCurrency) }}，转出 {{ ownAssetAdjustments.outflowCount }} 笔 {{ amount(ownAssetAdjustments.outflow,classificationCurrency) }}。</p>
+              <p v-if="store.ownerIdentityStatus === 'local-only' || store.ownerIdentityStatus === 'conflict'" role="status">{{ store.ownerIdentityError || '本人身份仅本机生效，尚未同步到账本。' }} <button type="button" :disabled="store.ownerIdentitySaving" @click="saveOwnerName(store.ledger.settings.ownerName)">重试同步本人身份</button></p>
+              <p v-else-if="store.ownerIdentityStatus === 'saved'">本人身份已保存。</p>
+            </section>
             <div class="tab-row">
               <button
                 v-for="tab in [
@@ -1308,13 +1326,14 @@ function openDrillTransaction(tx: Transaction) {
                 <p class="muted">仅按已识别的商户名称归组；支付机构名称和不明确的交易不会自动套用。</p>
                 <TransitionGroup name="merchant" tag="div">
                 <div v-for="group in pendingMerchantGroups" :key="group.key" class="merchant-confirm-row">
-                  <div><strong>{{ store.ledger.settings.privacy ? '••••' : group.key }}</strong><small>{{ group.count }} 笔 · {{ amount(group.amount) }}</small></div>
+                  <div><strong>{{ store.ledger.settings.privacy ? '••••' : group.key }}</strong><small>{{ group.count }} 笔 · {{ amount(group.amount) }}</small><button type="button" :disabled="merchantSaving[group.key] || ownerNameSaving || store.ownerIdentitySaving || group.key.length > 80" title="将该姓名私有保存为本人，全部同名转入和转出均从收支排除" @click="identifyMerchantAsOwner(group.key)">这是我本人 → 个人资产调整</button></div>
                   <select :disabled="merchantSaving[group.key]" v-model="merchantCategory[group.key]" :aria-label="`选择 ${group.key} 的类别`">
-                    <option value="">选择支出类别</option>
+                    <option value="">选择支出类别或个人资产调整</option>
+                    <option value="__own_transfer__">个人资产调整（本人互转，排除收支）</option>
                     <option v-for="category in categoryOptions" :key="category.categoryId" :value="category.categoryId">{{ category.name }}</option>
                   </select>
-                  <label class="checkbox"><input type="checkbox" :disabled="merchantSaving[group.key]" :checked="merchantRemember[group.key] !== false" @change="merchantRemember[group.key] = ($event.target as HTMLInputElement).checked" />以后同商户沿用</label>
-                  <button class="primary" type="button" :disabled="!merchantCategory[group.key] || merchantSaving[group.key]" @click="confirmMerchant(group.key)">{{ merchantSaving[group.key] ? '正在保存…' : `确认 ${group.count} 笔` }}</button>
+                  <label class="checkbox"><input type="checkbox" :disabled="merchantSaving[group.key] || merchantCategory[group.key] === '__own_transfer__'" :checked="merchantRemember[group.key] !== false" @change="merchantRemember[group.key] = ($event.target as HTMLInputElement).checked" />{{ merchantCategory[group.key] === '__own_transfer__' ? '本人身份持续排除全部同名流水' : '以后同商户沿用' }}</label>
+                  <button class="primary" type="button" :disabled="!merchantCategory[group.key] || merchantSaving[group.key] || store.ownerIdentitySaving" @click="confirmMerchant(group.key)">{{ store.ownerIdentitySaving && merchantCategory[group.key] === '__own_transfer__' ? '本机已生效，正在保存…' : merchantSaving[group.key] ? '正在保存…' : merchantCategory[group.key] === '__own_transfer__' ? '确认为本人互转，排除收支' : `确认 ${group.count} 笔` }}</button>
                   <button type="button" :disabled="merchantSaving[group.key]" @click="expandedMerchant = expandedMerchant === group.key ? '' : group.key">{{ expandedMerchant === group.key ? '收起明细' : '展开核对/排除个别记录' }}</button>
                   <div v-if="expandedMerchant === group.key" class="merchant-group-details"><p>勾选表示排除本次批量操作；排除个别记录时仅分类本次所选，不保存整组未来规则。</p><div v-for="row in pendingRows.filter(row => group.ids.includes(row.tx.txId)).slice((merchantDetailPage - 1) * 50, merchantDetailPage * 50)" :key="row.tx.txId"><label><input v-model="merchantExcluded" type="checkbox" :value="row.tx.txId" :disabled="merchantSaving[group.key]" />排除</label><button type="button" @click="openTx(row.tx)">{{ row.tx.bookingDate }} · {{ amount(row.tx.amount,row.tx.currency) }} · {{ store.ledger.settings.privacy ? '••••' : row.tx.summary }}</button></div><button :disabled="merchantDetailPage <= 1" @click="merchantDetailPage--">上一页</button><span>{{ merchantDetailPage }} / {{ Math.max(1,Math.ceil(group.count/50)) }}</span><button :disabled="merchantDetailPage * 50 >= group.count" @click="merchantDetailPage++">下一页</button></div>
                   <p v-if="merchantErrors[group.key]" role="alert">{{ merchantErrors[group.key] }}</p>
@@ -1543,9 +1562,9 @@ function openDrillTransaction(tx: Transaction) {
                 </div>
               </div>
               <div class="setting-row">
-                <div><strong>本人姓名（私有配置）</strong><p>{{ store.ledger.settings.ownerName ? '已配置本人互转识别；输入新姓名后保存可替换。' : '尚未配置，当前统计未排除本人互转。请填写真实户名并明确保存。' }}</p></div>
+                <div><strong>本人姓名（私有配置）</strong><p v-if="store.ownerIdentityStatus === 'local-only' || store.ownerIdentityStatus === 'conflict'" role="status">{{ store.ownerIdentityError }}</p><p>{{ store.ledger.settings.ownerName ? (store.ledger.settings.privacy ? '本人姓名已配置。' : `当前本人姓名：${store.ledger.settings.ownerName}。全部同名收支自动排除。`) : '尚未配置，当前统计未排除本人互转。请填写真实户名并明确保存。' }}</p></div>
                 <input v-model="ownerNameDraft" type="text" maxlength="80" placeholder="本人户名" :disabled="ownerNameSaving" />
-                <button type="button" :disabled="ownerNameSaving" @click="saveOwnerName">{{ ownerNameSaving ? '正在保存…' : '保存本人姓名' }}</button>
+                <button type="button" :disabled="ownerNameSaving" @click="saveOwnerName()">{{ ownerNameSaving ? '正在保存…' : '保存本人姓名' }}</button>
               </div>
               <div class="setting-row">
                 <div>
@@ -1646,7 +1665,9 @@ function openDrillTransaction(tx: Transaction) {
             </div>
           </div>
           <h3>人工确认</h3>
-          <p>方向：{{ drawerTx ? (deriveTransactionFacts(drawerTx, store.ledger.settings.ownerName).ownTransfer ? '本人互转' : moneyDecimal(drawerTx.amount).gt(0) ? '入账' : moneyDecimal(drawerTx.amount).lt(0) ? '出账' : '零金额') : '' }}</p>
+          <p>方向：{{ drawerTx ? (deriveTransactionFacts(drawerTx, store.ledger.settings.ownerName).ownTransfer ? '个人资产调整（本人互转）' : moneyDecimal(drawerTx.amount).gt(0) ? '入账' : moneyDecimal(drawerTx.amount).lt(0) ? '出账' : '零金额') : '' }}</p>
+          <p v-if="deriveTransactionFacts(drawerTx,store.ledger.settings.ownerName).ownTransfer">分类：个人资产调整（本人互转）。这笔记录不计收入、支出或消费待分类；原有人工标注保留审计。</p>
+          <button v-else-if="drawerTx.counterpartyName.trim()" type="button" :disabled="store.ownerIdentitySaving || txSaving" @click="identifyMerchantAsOwner(drawerTx.counterpartyName)">对手是我本人 → 个人资产调整（排除收支）</button>
           <label v-if="drawerEligible"
             >分类<select v-model="editCategory">
               <option value="">未分类</option>

@@ -1,3 +1,4 @@
+import { readOwnerIdentity, writeOwnerIdentity } from '../repositories/ownerIdentity'
 import { completeBatchIds } from '../domain/importVisibility'
 import { captureMetadataBaseline } from '../repositories/metadataState'
 import { defineStore } from 'pinia'
@@ -50,6 +51,75 @@ export const useLedgerStore = defineStore('ledger', () => {
   const annotationTasks = new Set<string>()
   let lastCloudState: 'cache'|'pending'|'synced' = 'cache'
   let deferredAnnotations: Annotation[] | null = null
+  const ownerIdentitySaving = ref(false)
+  const ownerIdentityStatus = ref<'unconfigured'|'saved'|'saving'|'local-only'|'conflict'>('unconfigured')
+  const ownerIdentityError = ref('')
+  let observedOwnerName = ''
+  const ownerScope = () => mode.value === 'cloud' ? `cloud:${cloudUid.value}` : mode.value
+  function reconcileOwnerIdentity(settings: Ledger['settings']): Ledger['settings'] {
+    observedOwnerName = settings.ownerName ?? ''
+    const cached = readOwnerIdentity(ownerScope())
+    if (cached) {
+      if (cached.name === observedOwnerName) {
+        ownerIdentityStatus.value = ownerIdentitySaving.value ? 'saving' : 'saved'
+        ownerIdentityError.value = ''
+        try { writeOwnerIdentity(ownerScope(),{name:cached.name,pendingSync:false,baseName:cached.name}) } catch { /* Cloud identity remains authoritative. */ }
+      } else {
+        ownerIdentityStatus.value = ownerIdentitySaving.value ? 'saving' : observedOwnerName !== cached.baseName && observedOwnerName ? 'conflict' : 'local-only'
+        if (!cached.pendingSync) { try { writeOwnerIdentity(ownerScope(),{...cached,pendingSync:true}) } catch { /* Effective identity is retained in memory. */ } }
+        if (ownerIdentityStatus.value === 'conflict') ownerIdentityError.value = '云端本人身份与本机不同；当前使用本机明确确认的身份，请核对后重试同步。'
+      }
+      return {...settings,ownerName:cached.name}
+    }
+    ownerIdentityStatus.value = observedOwnerName.trim() ? 'saved' : 'unconfigured'
+    ownerIdentityError.value = ''
+    return settings
+  }
+  async function setOwnerIdentity(value: string) {
+    if (busy.value || ownerIdentitySaving.value || importing.value || annotationTasks.size || metadataTasks) throw new Error('有保存或入库正在进行，请完成后设置本人身份')
+    const name = value.normalize('NFKC').trim()
+    if (!name || name.length > 80) throw new Error('请填写1至80字的本人姓名')
+    const currentSession = session, scope = ownerScope(), uid = cloudUid.value, targetMode = mode.value
+    const expectedName = observedOwnerName
+    // Cache first: a rejected/offline cloud write must not silently undo the
+    // identity the user just confirmed or reintroduce their transfers as spending.
+    writeOwnerIdentity(scope,{name,pendingSync:true,baseName:expectedName})
+    ledger.value.settings = {...ledger.value.settings,ownerName:name}
+    ownerIdentitySaving.value = true
+    ownerIdentityStatus.value = 'saving'
+    ownerIdentityError.value = ''
+    metadataTasks++
+    try {
+      if (targetMode === 'cloud') {
+        if (!navigator.onLine) throw new Error('当前离线')
+        const { saveCloudOwnerIdentity } = await import('../repositories/cloud')
+        const result = await saveCloudOwnerIdentity(uid,name,expectedName)
+        if (session !== currentSession) throw new Error('账本已切换，请回原账本核对身份保存结果')
+        observedOwnerName = result.settings.ownerName ?? ''
+        if (!result.saved) {
+          ownerIdentityStatus.value = 'conflict'
+          ownerIdentityError.value = '另一设备已修改本人身份；本机排除已生效，请核对后重试同步。'
+          return {synced:false}
+        }
+      } else if (targetMode === 'local') await saveLocal(ledger.value)
+      try { writeOwnerIdentity(scope,{name,pendingSync:false,baseName:name}) } catch { /* The ledger save has already been confirmed. */ }
+      observedOwnerName = name
+      if (session === currentSession) {
+        ledger.value.settings = {...ledger.value.settings,ownerName:name}
+        ownerIdentityStatus.value = 'saved'
+      }
+      return {synced:true}
+    } catch (error) {
+      try { writeOwnerIdentity(scope,{name,pendingSync:true,baseName:expectedName}) } catch { /* Preserve the effective in-memory identity. */ }
+      if (session === currentSession) {
+        ledger.value.settings = {...ledger.value.settings,ownerName:name}
+        ownerIdentityStatus.value = 'local-only'
+        ownerIdentityError.value = `本机已生效，尚未同步到账本：${error instanceof Error ? error.message : '保存失败'}。可重试同步；请检查网络及现有安全规则是否允许本人姓名字段。`
+      }
+      return {synced:false}
+    } finally { metadataTasks--; ownerIdentitySaving.value = false }
+  }
+  ledger.value.settings = reconcileOwnerIdentity(ledger.value.settings)
   const analytics = computed(() => aggregate(ledger.value, filter.value))
   async function switchMode(next: 'guest' | 'demo' | 'local') {
     if (importing.value || metadataTasks || annotationTasks.size) throw new Error('有写入正在进行，请完成后切换账本')
@@ -66,6 +136,7 @@ export const useLedgerStore = defineStore('ledger', () => {
       if (next === 'local') ledger.value = await loadLocal()
       else ledger.value = next === 'demo' ? demoLedger() : emptyLedger()
       mode.value = next
+      ledger.value.settings = reconcileOwnerIdentity(ledger.value.settings)
       localStorage.setItem('pfa-ledger-mode',next)
       filter.value.accountIds = []
       filter.value.currency = ledger.value.settings.currency
@@ -78,6 +149,7 @@ export const useLedgerStore = defineStore('ledger', () => {
   async function enterCloud(uid: string, next: Ledger) {
     if (importing.value || metadataTasks || annotationTasks.size) throw new Error('有写入正在进行，请完成后切换账本')
     const { watchCloud } = await import('../repositories/cloud')
+    if (ownerIdentitySaving.value || metadataTasks || annotationTasks.size) throw new Error('有写入正在进行，请完成后切换账本')
     session++
     sessionVersion.value = session
     deferredAnnotations = null
@@ -85,6 +157,7 @@ export const useLedgerStore = defineStore('ledger', () => {
     cloudUid.value = uid
     ledger.value = next
     mode.value = 'cloud'
+    ledger.value.settings = reconcileOwnerIdentity(ledger.value.settings)
     localStorage.setItem('pfa-ledger-mode','cloud')
     filter.value.accountIds = []
     filter.value.currency = next.settings.currency
@@ -96,6 +169,7 @@ export const useLedgerStore = defineStore('ledger', () => {
       uid,
       (patch, status) => {
         if (mode.value !== 'cloud' || cloudUid.value !== uid) return
+        if (patch.settings) patch = {...patch,settings:reconcileOwnerIdentity(patch.settings)}
         if (patch.annotations) allAnnotations = patch.annotations
         if (patch.links) allLinks = patch.links
         if (patch.annotations && annotationTasks.size) { deferredAnnotations = patch.annotations; patch = { ...patch }; delete patch.annotations }
@@ -145,6 +219,11 @@ export const useLedgerStore = defineStore('ledger', () => {
   async function persist() {
     const target = JSON.parse(JSON.stringify(ledger.value)) as Ledger, targetMode = mode.value, uid = cloudUid.value
     const baseline = captureMetadataBaseline()
+    // Generic preference saves must not accidentally upload an unsynced local identity.
+    if (targetMode === 'cloud' && (readOwnerIdentity(ownerScope())?.pendingSync || ownerIdentityStatus.value !== 'saved')) {
+      if (observedOwnerName) target.settings.ownerName = observedOwnerName
+      else delete target.settings.ownerName
+    }
     metadataTasks++
     try {
       if (targetMode === 'local') await saveLocal(target)
@@ -155,6 +234,7 @@ export const useLedgerStore = defineStore('ledger', () => {
     } finally { metadataTasks-- }
   }
   async function commitImport(preview: ImportPreview, onProgress?: (completed: number, total: number) => void) {
+    if (ownerIdentitySaving.value || busy.value) throw new Error('本人身份保存或账本切换正在进行，请完成后入库')
     if (mode.value === 'demo') throw new Error('演示模式不接收真实流水，请切换本地账本')
     const startedSession = session
     const batchId = await importBatchId(preview)
@@ -469,7 +549,7 @@ export const useLedgerStore = defineStore('ledger', () => {
     try { await persist() } catch (error) { category.archived = before; throw error }
   }
   async function updateSettings(patch: Partial<Ledger['settings']>) {
-    if (Object.hasOwn(patch,'ownerName') && (annotationTasks.size || importing.value)) throw new Error('分类或入库正在进行，请完成后修改本人姓名')
+    if (Object.hasOwn(patch,'ownerName')) { await setOwnerIdentity(patch.ownerName ?? ''); return }
     const before = {...ledger.value.settings}, oldCurrency = filter.value.currency
     Object.assign(ledger.value.settings,patch)
     if (patch.currency) filter.value.currency = patch.currency
@@ -525,6 +605,7 @@ export const useLedgerStore = defineStore('ledger', () => {
     try { await persist() } catch (error) { ledger.value.rules = before; source.archived = archived; throw new Error(`交易已迁移，规则/归档保存失败，请重试：${error instanceof Error ? error.message : '保存失败'}`) }
   }
   async function setLedger(next: Ledger) {
+    if (ownerIdentitySaving.value) throw new Error('本人身份正在保存，请完成后恢复账本')
     if (mode.value !== 'local') throw new Error('恢复账本只支持本地模式')
     const previous = ledger.value
     ledger.value = next
@@ -572,6 +653,10 @@ export const useLedgerStore = defineStore('ledger', () => {
     error,
     filter,
     analytics,
+    ownerIdentityStatus,
+    ownerIdentityError,
+    ownerIdentitySaving,
+    setOwnerIdentity,
     switchMode,
     enterCloud,
     restoreCloudSession,

@@ -1,4 +1,4 @@
-import { deriveTransactionFacts, effectiveExpenseCategory, needsExpenseCategory } from './transactionFacts'
+import { deriveTransactionFacts, effectiveExpenseCategory, needsExpenseCategory, summarizeOwnTransfers } from './transactionFacts'
 import Decimal from 'decimal.js'
 import { datesBetween, daysBetween, monthKey, weekKey, yearKey } from './dates'
 import { moneyDecimal } from './money'
@@ -46,10 +46,11 @@ export function selected(ledger: Ledger, filter: DateFilter, local = false): Joi
       if (!local) return true
       const facts = deriveTransactionFacts(tx, ledger.settings.ownerName)
       if (filter.direction && (filter.direction === 'own' ? !facts.ownTransfer : facts.ownTransfer || facts.direction !== filter.direction)) return false
+      const effectiveCategory = facts.ownTransfer ? '__own_transfer__' : facts.direction === 'outflow' ? effectiveExpenseCategory(tx,a,ledger.categories,ledger.settings.ownerName) : ledger.categories.find(category=>category.categoryId === a?.categoryId && category.kind === 'income')?.categoryId ?? ''
       if (
         filter.categoryId &&
-        a?.categoryId !== filter.categoryId &&
-        parentCategory(a?.categoryId ?? null, ledger.categories) !== filter.categoryId
+        effectiveCategory !== filter.categoryId &&
+        parentCategory(effectiveCategory || null, ledger.categories) !== filter.categoryId
       )
         return false
       if (filter.merchant && (a?.merchantKey || tx.counterpartyName.trim()) !== filter.merchant) return false
@@ -272,6 +273,7 @@ export function aggregate(ledger: Ledger, filter: DateFilter) {
     flowRows,
     expenseRows,
     incomeRows,
+    ownTransfers: summarizeOwnTransfers(rows.map(row=>row.tx),ledger.settings.ownerName),
     excludedTransferCount: transfers.size ? rows.filter(({ tx }) => transfers.has(tx.txId)).length : 0,
     inflow,
     outflow,

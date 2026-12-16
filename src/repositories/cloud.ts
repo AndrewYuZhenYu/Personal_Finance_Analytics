@@ -454,6 +454,21 @@ export async function removeCloudBatch(uid: string, batchId: string): Promise<vo
   }
   await deleteDoc(batchRef)
 }
+export async function saveCloudOwnerIdentity(uid: string, ownerName: string, expectedName: string) {
+  const { db } = initFirebase()
+  const ref = doc(db,'users',uid,'settings','main')
+  const result = await runTransaction(db,async transaction=>{
+    const snapshot = await transaction.get(ref)
+    const current = snapshot.exists() ? snapshot.data() as Ledger['settings'] : emptyLedger().settings
+    const currentName = current.ownerName ?? ''
+    if (currentName !== expectedName && currentName !== ownerName) return { saved:false,settings:current }
+    const settings = {...current,ownerName}
+    transaction.set(ref,settings)
+    return {saved:true,settings}
+  })
+  metadataCache.set(`${uid}/settings/main`,stable(result.settings))
+  return result
+}
 export async function saveCloudMetadata(uid: string, ledger: Ledger, baseline: ReadonlyMap<string,string> = new Map(metadataCache)) {
   const { db } = initFirebase()
   const all: [string, string, unknown][] = []

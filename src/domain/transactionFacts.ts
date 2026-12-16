@@ -28,3 +28,25 @@ export function needsExpenseCategory(tx: Transaction, annotation: Annotation | u
   const facts = deriveTransactionFacts(tx, ownerName)
   return facts.included && facts.direction === 'outflow' && effectiveExpenseCategory(tx, annotation, dictionary, ownerName) === 'uncategorized'
 }
+
+export function summarizeOwnTransfers(transactions: Transaction[], ownerName = '', currency = '') {
+  const rows = transactions.filter(tx => (!currency || tx.currency === currency) && isOwnTransfer(tx,ownerName))
+  const inflowRows = rows.filter(tx => moneyDecimal(tx.amount).gt(0))
+  const outflowRows = rows.filter(tx => moneyDecimal(tx.amount).lt(0))
+  return {
+    rows,
+    count:rows.length,
+    inflowCount:inflowRows.length,
+    outflowCount:outflowRows.length,
+    inflow:inflowRows.reduce((sum,tx)=>sum.plus(moneyDecimal(tx.amount)),moneyDecimal(null)),
+    outflow:outflowRows.reduce((sum,tx)=>sum.plus(moneyDecimal(tx.amount).abs()),moneyDecimal(null)),
+  }
+}
+export function transactionCategoryLabel(tx: Transaction, annotation: Annotation | undefined, dictionary: Category[], ownerName = ''): string {
+  const facts = deriveTransactionFacts(tx,ownerName)
+  if (facts.ownTransfer) return '个人资产调整（本人互转）'
+  if (facts.direction === 'inflow') return '入账（无需支出分类）'
+  if (facts.direction === 'zero') return '零金额（不计收支）'
+  const category = effectiveExpenseCategory(tx,annotation,dictionary,ownerName)
+  return category === 'uncategorized' ? '待分类' : dictionary.find(item=>item.categoryId === category)?.name ?? '待分类'
+}
