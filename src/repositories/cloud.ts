@@ -323,6 +323,7 @@ export async function commitCloudImport(
         return ownerTx
       }))
       let created = 0, existing = 0, duplicate = 0
+      const writtenIdentities = new Set<string>()
       for (const [index, { plan, prior, existing: stored }] of states.entries()) {
         if (stored.exists()) {
           if (stored.data().fingerprint !== plan.safe.fingerprint) throw new Error('中断批次来源行与当前解析结果不一致，已停止覆盖')
@@ -339,6 +340,8 @@ export async function commitCloudImport(
           }
           duplicate++; continue
         }
+        if (plan.identityRef && writtenIdentities.has(plan.identityRef.path)) { duplicate++; continue }
+        if (plan.identityRef) writtenIdentities.add(plan.identityRef.path)
         transaction.set(plan.txRef, plan.safe)
         transaction.set(doc(db, 'users', uid, 'annotations', plan.txId), plan.annotation)
         if (plan.identityRef) transaction.set(plan.identityRef, { txId: plan.txId, batchId, accountId: plan.tx.accountId, currency: plan.tx.currency, createdAt: plan.safe.createdAt })

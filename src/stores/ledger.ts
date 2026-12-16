@@ -135,7 +135,7 @@ export const useLedgerStore = defineStore('ledger', () => {
   async function commitImport(preview: ImportPreview, onProgress?: (completed: number, total: number) => void) {
     if (mode.value === 'demo') throw new Error('演示模式不接收真实流水，请切换本地账本')
     if (ledger.value.batches.some((b) => b.fileHash === preview.fileHash && b.status === 'complete'))
-      throw new Error('相同字节文件已经成功导入')
+      return 0
     if (mode.value === 'cloud') {
       if (!cloudUid.value) throw new Error('尚未登录云账本')
       if (importing.value) throw new Error('已有入库任务正在执行')
@@ -168,7 +168,8 @@ export const useLedgerStore = defineStore('ledger', () => {
     }
 
     const selected = preview.rows.filter((r) => r.tx && r.decision === 'keep')
-    if (!selected.length) throw new Error('没有可导入的交易')
+    const duplicates = preview.rows.filter(row => row.tx && row.status === 'duplicate')
+    if (!selected.length && !duplicates.length) throw new Error('没有可导入的交易')
     const batchId = crypto.randomUUID()
     const next = JSON.parse(JSON.stringify(ledger.value)) as Ledger
     for (const account of preview.accounts)
@@ -178,6 +179,7 @@ export const useLedgerStore = defineStore('ledger', () => {
       if (account && !account.sourceAccountKeys.includes(binding.sourceKey))
         account.sourceAccountKeys.push(binding.sourceKey)
     }
+    for (const row of duplicates) { const existing = next.transactions.find(tx => tx.fingerprint === row.tx!.fingerprint); if (existing && !existing.batchIds.includes(batchId)) existing.batchIds.push(batchId) }
     for (const row of selected) {
       const tx = row.tx!
       tx.batchIds = [batchId]
@@ -504,13 +506,11 @@ export const useLedgerStore = defineStore('ledger', () => {
   async function removeBatch(id: string) {
     if (mode.value === 'demo') throw new Error('演示账本不能撤销批次')
     if (mode.value === 'cloud') {
-      const ids = new Set(ledger.value.transactions.filter((t) => t.batchIds.includes(id)).map((t) => t.txId))
-      const { removeCloudBatch } = await import('../repositories/cloud')
-      await removeCloudBatch(cloudUid.value, id)
-      ledger.value.transactions = ledger.value.transactions.filter((t) => !ids.has(t.txId))
-      ledger.value.annotations = ledger.value.annotations.filter((a) => !ids.has(a.txId))
-      ledger.value.links = ledger.value.links.filter((l) => !l.txIds.some((txId) => ids.has(txId)))
-      ledger.value.batches = ledger.value.batches.filter((b) => b.batchId !== id)
+      if (importing.value || annotationTasks.size) throw new Error('有进行中的写入，请完成后撤销批次')
+      const uid = cloudUid.value
+      const { removeCloudBatch, loadCloud } = await import('../repositories/cloud')
+      await removeCloudBatch(uid, id)
+      if (mode.value === 'cloud' && cloudUid.value === uid) await enterCloud(uid, await loadCloud(uid))
       return
     }
     const next = JSON.parse(JSON.stringify(ledger.value)) as Ledger

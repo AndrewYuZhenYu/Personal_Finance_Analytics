@@ -3,12 +3,12 @@ import type { EChartsOption } from 'echarts'
 import Decimal from 'decimal.js'
 import type { Analytics, Bucket } from '../domain/analytics'
 import { categoryLabel } from '../domain/analytics'
-import { datesBetween, localToday, monthKey } from '../domain/dates'
+import { addDays, datesBetween, localToday, monthKey, weekKey } from '../domain/dates'
 import { moneyDecimal } from '../domain/money'
 import { latestBalanceTransaction } from '../domain/balances'
 import type { DateFilter, Ledger, Transaction } from '../domain/types'
 
-export type ChartRow = { label: string; value: number; extra?: string; color?: string }
+export type ChartRow = { key?: string; series?: Record<string, number | null>; label: string; value: number; extra?: string; color?: string }
 export type ChartView = { option: EChartsOption | null; rows: ChartRow[]; reason?: string }
 const n = (d: Decimal) => d.toNumber()
 const palette = [
@@ -138,6 +138,7 @@ function pie(rows: ChartRow[], centerText = ''): EChartsOption {
         data: rows.map((x) => ({
           name: x.label,
           value: x.value,
+          id: x.key,
           itemStyle: x.color ? { color: x.color } : undefined,
         })),
       },
@@ -168,7 +169,7 @@ function basicRows(
   return [...map]
     .filter(([, v]) => v.amount.gt(0))
     .map(([key, v]) => ({
-      label: label(key),
+      key, label: label(key),
       value: n(v.amount),
       extra: `${v.count} 笔`,
       color: color?.(key),
@@ -243,7 +244,7 @@ function monthlyCategory(analytics: Analytics, ledger: Ledger, percent: boolean,
     .map((x) => x[0])
   const visible = line ? keys.slice(0, 5) : keys
   const series = visible.map((key) => ({
-    name: categoryLabel(key, ledger.categories),
+    id: key, name: categoryLabel(key, ledger.categories),
     color: categoryColor(key, ledger),
     type: (line ? 'line' : 'bar') as 'line' | 'bar',
     stack: line ? undefined : 'categories',
@@ -300,7 +301,7 @@ function calendar(analytics: Analytics, month = false): ChartView {
     rows,
   )
 }
-export function chartDataset(
+function rawChartDataset(
   id: string,
   analytics: Analytics,
   ledger: Ledger,
@@ -656,7 +657,7 @@ export function chartDataset(
     case 'C28': {
       const rows = analytics.flowRows
         .filter(({ tx }) => moneyDecimal(tx.amount).lt(0))
-        .map(({ tx }) => ({ label: tx.bookingDate, value: n(moneyDecimal(tx.amount).abs()) }))
+        .map(({ tx }) => ({ key: tx.txId, label: tx.bookingDate, value: n(moneyDecimal(tx.amount).abs()) }))
       return view(
         {
           tooltip: { trigger: 'item' },
@@ -672,7 +673,7 @@ export function chartDataset(
       const rows = analytics.flowRows
         .filter(({ tx }) => moneyDecimal(tx.amount).lt(0))
         .map(({ tx }) => ({
-          label: `${tx.bookingDate} · ${tx.counterpartyName || tx.summary || '未知'}`,
+          key: tx.txId, label: `${tx.bookingDate} · ${tx.counterpartyName || tx.summary || '未知'}`,
           value: n(moneyDecimal(tx.amount).abs()),
         }))
         .sort((a, b) => b.value - a.value)
@@ -710,14 +711,14 @@ export function chartDataset(
       const merchant = [...analytics.merchants].sort((a, b) => b[1].amount.comparedTo(a[1].amount))[0]?.[0]
       const rows = m.map((b) => ({
         label: b.key,
-        value: analytics.flowRows
+        value: n(analytics.expenseRows
           .filter(
-            ({ tx }) =>
-              tx.counterpartyName === merchant &&
+            ({ tx, annotation }) =>
+              (annotation?.merchantKey || tx.counterpartyName.trim() || '未知商户') === merchant &&
               monthKey(tx.bookingDate) === b.key &&
               moneyDecimal(tx.amount).lt(0),
           )
-          .reduce((a, { tx }) => a + n(moneyDecimal(tx.amount).abs()), 0),
+          .reduce((a, { tx }) => a.plus(moneyDecimal(tx.amount).abs()), new Decimal(0))),
       }))
       return view(
         axis(
@@ -920,4 +921,53 @@ export function chartDataset(
     default:
       return { option: null, rows: [], reason: '此分析视图需要更多数据或尚未实现' }
   }
+}
+
+export type ChartSelection = { chartId: string; label: string; seriesName?: string; seriesId?: string; dataIndex?: number; key?: string; value?: number }
+export function chartDataset(id: string, analytics: Analytics, ledger: Ledger, filter: DateFilter): ChartView {
+  const result = rawChartDataset(id, analytics, ledger, filter)
+  const option = result.option as { xAxis?: { data?: string[] }; yAxis?: { data?: string[] }; series?: { name?: string; data?: unknown[] }[] } | null
+  const series = Array.isArray(option?.series) ? option.series.filter(item => item.name && Array.isArray(item.data)) : []
+  const labels = option?.xAxis?.data ?? option?.yAxis?.data
+  if (series.length > 1 && labels) for (const row of result.rows) {
+    const index = labels.indexOf(row.label)
+    if (index < 0) continue
+    row.series = Object.fromEntries(series.map(item => { const value = item.data?.[index]; return [item.name!, typeof value === 'number' ? value : null] }))
+  }
+  return result
+}
+export function chartTransactions(selection: ChartSelection, analytics: Analytics, ledger: Ledger): Analytics['rows'] {
+  const { chartId: id, label, seriesName = '' } = selection
+  const income = /收入|流入|来源/.test(seriesName)
+  const expense = /支出|流出|消费/.test(seriesName)
+  let rows = ['C02','C03','C06','C07','C08','C38','C50'].includes(id) ? (income ? analytics.incomeRows : expense ? analytics.expenseRows : analytics.flowRows) : id === 'C40' ? analytics.incomeRows : analytics.expenseRows
+  const date = /^\d{4}-\d{2}(?:-\d{2})?/.exec(label)?.[0] ?? ''
+  const categoryKey = (row: Analytics['rows'][number]) => { const sub = effectiveExpenseCategory(row.tx, row.annotation, ledger.categories, ledger.settings.ownerName); return ledger.categories.find(c => c.categoryId === sub)?.parentId ?? sub }
+  const merchantKey = (row: Analytics['rows'][number]) => row.annotation?.merchantKey || row.tx.counterpartyName.trim() || '未知商户'
+  if (['C01','C02','C03','C21','C22','C25'].includes(id)) return rows.filter(row => row.tx.bookingDate === date)
+  if (id === 'C04') return rows.filter(row => weekKey(row.tx.bookingDate) === date)
+  if (['C05','C06','C07','C08'].includes(id)) return rows.filter(row => row.tx.bookingDate.startsWith(date.slice(0, 7)))
+  if (id === 'C09') return rows.filter(row => row.tx.bookingDate >= addDays(date, -6) && row.tx.bookingDate <= date)
+  if (['C10','C11'].includes(id)) return rows.filter(row => row.tx.bookingDate.startsWith((selection.seriesName && /^\d{4}-\d{2}$/.test(selection.seriesName) ? selection.seriesName : date.slice(0,7))) && row.tx.bookingDate <= (date.length === 10 ? date : `${selection.seriesName}-${label.padStart(2,'0')}`))
+  if (id === 'C12') return rows.filter(row => row.tx.bookingDate.startsWith(date.slice(0,4)) && row.tx.bookingDate <= date)
+  if (id === 'C50') return rows.filter(row => row.tx.bookingDate.startsWith(label.slice(0,4)))
+  if (['C13','C14','C15','C16','C17'].includes(id)) {
+    const key = selection.key ?? chartDataset(id, analytics, ledger, { from:'',to:'',accountIds:[],currency:'',nature:'',categoryId:'',merchant:'',search:'' }).rows.find(row => row.label === label)?.key
+    if (!key) return []
+    return rows.filter(row => key.endsWith(':direct') ? effectiveExpenseCategory(row.tx, row.annotation, ledger.categories, ledger.settings.ownerName) === key.slice(0,-7) : categoryKey(row) === key || effectiveExpenseCategory(row.tx, row.annotation, ledger.categories, ledger.settings.ownerName) === key)
+  }
+  if (['C18','C19','C20'].includes(id)) { const key = selection.seriesId; return rows.filter(row => row.tx.bookingDate.startsWith(date.slice(0,7)) && (key ? categoryKey(row) === key : categoryLabel(categoryKey(row), ledger.categories) === seriesName)) }
+  if (id === 'C23') return rows.filter(row => ['周日','周一','周二','周三','周四','周五','周六'][new Date(`${row.tx.bookingDate}T00:00:00Z`).getUTCDay()] === label)
+  if (id === 'C24') return rows.filter(row => { const weekday = new Date(`${row.tx.bookingDate}T00:00:00Z`).getUTCDay(); return `${weekday === 0 ? 6 : weekday-1}-${Number(row.tx.transactionTime?.slice(0,2))}` === label && row.tx.transactionTime })
+  if (id === 'C26') { const bounds = [0,20,50,100,200,500,1000,Infinity], index = selection.dataIndex ?? -1; return rows.filter(row => index >= 0 && moneyDecimal(row.tx.amount).abs().gte(bounds[index]!) && (bounds[index+1] === Infinity || moneyDecimal(row.tx.amount).abs().lt(bounds[index+1]!))) }
+  if (['C28','C29'].includes(id)) { const key = selection.key ?? rawChartDataset(id,analytics,ledger,{from:'',to:'',accountIds:[],currency:'',nature:'',categoryId:'',merchant:'',search:''}).rows[selection.dataIndex ?? -1]?.key; return rows.filter(row => row.tx.txId === key) }
+  if (['C30','C31','C32','C34'].includes(id)) return rows.filter(row => merchantKey(row) === label)
+  if (id === 'C33') { const merchant = [...analytics.merchants].sort((a,b) => b[1].amount.comparedTo(a[1].amount))[0]?.[0]; return rows.filter(row => merchantKey(row) === merchant && row.tx.bookingDate.startsWith(date.slice(0,7))) }
+  if (['C38','C39'].includes(id)) return rows.filter(row => (ledger.accounts.find(a => a.accountId === row.tx.accountId)?.bankName ?? '未知银行') === label)
+  if (id === 'C40') return rows.filter(row => categoryLabel(row.annotation?.categoryId ?? '未分类流入', ledger.categories) === label)
+  if (id === 'C48') return rows.filter(row => { const category = effectiveExpenseCategory(row.tx,row.annotation,ledger.categories,ledger.settings.ownerName); return (category === 'uncategorized' ? '待分类' : row.annotation?.classificationStatus === 'manual' ? '人工确认' : row.annotation?.classificationStatus === 'rule' ? '规则建议' : '待确认') === label })
+  // Balance and coverage values are evidence metrics, not sums of transaction amounts.
+  rows = analytics.rows
+  if (['C35','C36','C37'].includes(id)) return rows.filter(row => row.tx.balance && (id === 'C37' || ledger.accounts.find(a => a.accountId === row.tx.accountId)?.displayName === (seriesName || label)) && (!date || row.tx.bookingDate <= date))
+  return []
 }

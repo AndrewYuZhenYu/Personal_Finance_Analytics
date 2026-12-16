@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import * as echarts from 'echarts'
-import { chartDataset } from '../charts/datasets'
+import { chartDataset, type ChartSelection } from '../charts/datasets'
 import { chartRegistry } from '../charts/registry'
 import type { Analytics } from '../domain/analytics'
 import type { DateFilter, Ledger } from '../domain/types'
@@ -15,10 +15,11 @@ const props = defineProps<{
   privacy: boolean
   compact?: boolean
 }>()
-const emit = defineEmits<{ point: [label: string] }>()
+const emit = defineEmits<{ point: [selection: ChartSelection] }>()
 const definition = computed(() => chartRegistry.find((x) => x.id === props.id)!)
 const displayTitle = computed(() => props.id === 'C10' ? `${props.analytics.monthly.at(-1)?.key ?? ''} 选中范围累计支出` : props.id === 'C12' ? `${props.analytics.yearly.at(-1)?.key ?? ''} 选中范围累计支出` : definition.value.title)
 const data = computed(() => chartDataset(props.id, props.analytics, props.ledger, props.filter))
+const seriesColumns = computed(() => [...new Set(data.value.rows.flatMap(row => Object.keys(row.series ?? {})))])
 const element = ref<HTMLDivElement | null>(null)
 const full = ref(false),
   showTable = ref(false),
@@ -123,7 +124,12 @@ function render() {
   if (!instance) {
     instance = echarts.init(element.value, undefined, { renderer: 'canvas' })
     instanceTheme = theme
-    instance.on('click', (p) => emit('point', String(p.name ?? '')))
+    instance.on('click', (p) => {
+      const datum = p.data as { id?: string } | undefined
+      const value = Array.isArray(p.value) ? p.value : null
+      const label = props.id === 'C24' && value ? `${value[1]}-${value[0]}` : String(p.name || (value ? value[0] : ''))
+      emit('point', { chartId: props.id, label, seriesName: p.seriesName, seriesId: String((p as unknown as { seriesId?: string }).seriesId ?? ''), dataIndex: p.dataIndex, key: datum?.id ?? data.value.rows[p.dataIndex]?.key, value: typeof p.value === 'number' ? p.value : value ? Number(value.at(-1)) : undefined })
+    })
   }
   if (instance) zoomState = (instance.getOption() as { dataZoom?: unknown }).dataZoom ?? zoomState
   const option = interactiveOption(data.value.option)
@@ -167,8 +173,8 @@ function exportCsv() {
   if (props.privacy) return
   const quote = (s: string) => `"${safeCell(s).replace(/"/g, '""')}"`
   const lines = [
-    '标签,数值,说明',
-    ...data.value.rows.map((x) => [quote(x.label), Number.isFinite(x.value) ? String(x.value) : '', quote(x.extra ?? '')].join(',')),
+    ['标签', ...(seriesColumns.value.length ? seriesColumns.value : ['数值']), '说明'].map(quote).join(','),
+    ...data.value.rows.map(row => [quote(row.label), ...(seriesColumns.value.length ? seriesColumns.value.map(key => row.series?.[key] ?? '') : [row.value]), quote(row.extra ?? '')].join(',')),
   ]
   downloadBlob(
     new Blob(['\uFEFF', lines.join('\n')], { type: 'text/csv;charset=utf-8' }),
@@ -231,7 +237,7 @@ function exportCsv() {
         <thead>
           <tr>
             <th>项目</th>
-            <th>数值</th>
+            <th v-if="!seriesColumns.length">数值</th><th v-for="name in seriesColumns" :key="name">{{ name }}</th>
             <th>说明</th>
           </tr>
         </thead>
@@ -239,11 +245,11 @@ function exportCsv() {
           <tr
             v-for="(row, index) in data.rows"
             :key="`${row.label}-${index}`"
-            @click="emit('point', row.label)"
+            @click="emit('point', { chartId: id, label: row.label, dataIndex: index, key: row.key, value: row.value })"
           >
             <td>{{ row.label }}</td>
-            <td>{{ row.value.toLocaleString('zh-CN', { maximumFractionDigits: 2 }) }}</td>
-            <td>{{ row.extra }}</td>
+            <td v-if="!seriesColumns.length">{{ row.value.toLocaleString('zh-CN', { maximumFractionDigits: 2 }) }}</td>
+            <td v-for="name in seriesColumns" :key="name">{{ row.series?.[name] ?? '—' }}</td><td>{{ row.extra }}</td>
           </tr>
         </tbody>
       </table>

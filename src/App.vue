@@ -33,6 +33,7 @@ const PdfImportPanel = defineAsyncComponent(() => import('./components/PdfImport
 const CloudPanel = defineAsyncComponent(() => import('./components/CloudPanel.vue'))
 const ReconciliationPanel = defineAsyncComponent(() => import('./components/ReconciliationPanel.vue'))
 const CategoryManager = defineAsyncComponent(() => import('./components/CategoryManager.vue'))
+import { chartTransactions, type ChartSelection } from './charts/datasets'
 import { chartRegistry, p0Charts } from './charts/registry'
 import type { StandardRecord } from './domain/import'
 import { selected } from './domain/analytics'
@@ -202,21 +203,8 @@ const visibleCharts = computed(() =>
         `${c.id} ${c.title} ${c.description}`.toLowerCase().includes(chartSearch.value.toLowerCase())),
   ),
 )
-const drillRows = computed(() => {
-  const label = drillLabel.value
-  if (!label) return []
-  const prefix = /^\d{4}-\d{2}(?:-\d{2})?/.exec(label)?.[0]
-  return store.analytics.rows
-    .filter(({ tx, annotation }) =>
-      prefix
-        ? tx.bookingDate.startsWith(prefix)
-        : tx.counterpartyName === label ||
-          annotation?.merchantKey === label ||
-          categoryName(annotation?.categoryId ?? null, store.ledger.categories) === label ||
-          store.ledger.accounts.find((a) => a.accountId === tx.accountId)?.displayName === label,
-    )
-
-})
+const drillSelection = ref<ChartSelection | null>(null)
+const drillRows = computed(() => drillSelection.value ? chartTransactions(drillSelection.value, store.analytics, store.ledger) : [])
 const categoryOptions = computed(() => store.ledger.categories.filter(c => !c.archived && c.kind === 'expense')
   .sort((a, b) => a.order - b.order || a.name.localeCompare(b.name)))
 const drawerEligible = computed(() => {
@@ -562,8 +550,9 @@ async function exportXlsx() {
   )
   downloadBlob(blob, `finance-transactions-${today}.xlsx`)
 }
-function chartPoint(label: string) {
-  drillLabel.value = label
+function chartPoint(selection: ChartSelection) {
+  drillSelection.value = selection
+  drillLabel.value = selection.label || selection.seriesName || '图表依据'
 }
 function openMerchant(name: string) {
   store.filter.merchant = name
@@ -1717,7 +1706,7 @@ function openDrillTransaction(tx: Transaction) {
           <button class="icon-button" type="button" aria-label="关闭明细" @click="drillLabel = ''">×</button>
         </div>
         <div class="drawer-body">
-          <p>同一全局筛选条件下的关联交易 · {{ drillRows.length }} 笔</p><div class="pagination"><button type="button" :disabled="drillPage <= 1" @click="drillPage--">上一页</button><span>{{ drillPage }} / {{ Math.max(1, Math.ceil(drillRows.length / 100)) }} 页</span><button type="button" :disabled="drillPage * 100 >= drillRows.length" @click="drillPage++">下一页</button></div>
+          <p v-if="drillSelection">图表 {{ drillSelection.seriesName }} 数值：{{ store.ledger.settings.privacy ? '••••' : drillSelection.value ?? '—' }}；以下为对应交易/余额依据，比率、余额和覆盖天数不等同于流水金额合计。</p><p>同一全局筛选条件下的关联交易 · {{ drillRows.length }} 笔</p><div class="pagination"><button type="button" :disabled="drillPage <= 1" @click="drillPage--">上一页</button><span>{{ drillPage }} / {{ Math.max(1, Math.ceil(drillRows.length / 100)) }} 页</span><button type="button" :disabled="drillPage * 100 >= drillRows.length" @click="drillPage++">下一页</button></div>
           <button
             v-for="row in drillRows.slice((drillPage - 1) * 100, drillPage * 100)"
             :key="row.tx.txId"
