@@ -86,6 +86,8 @@ function sample(): { ledger: Ledger; filter: DateFilter } {
   add('2026-01-01', 'A', '-40', 'expense', 'meals')
   add('2026-01-02', 'A', '-200', 'internal_transfer', null)
   add('2026-01-02', 'B', '200', 'internal_transfer', null)
+  ledger.transactions[2].counterpartyName = '余震宇'
+  ledger.transactions[3].counterpartyName = '余震宇'
   add('2026-01-02', 'B', '-30', 'expense', 'transport')
   add('2026-01-03', 'A', '-50', 'expense', 'meals')
   add('2026-01-03', 'A', '10', 'refund', 'meals')
@@ -363,7 +365,13 @@ describe('关联与余额核对', () => {
     const { ledger } = sample()
     ledger.annotations[2].nature = 'unknown'
     ledger.annotations[3].nature = 'unknown'
+    ledger.transactions[2].counterpartyName = '虚构对手'
+    ledger.transactions[3].counterpartyName = '虚构对手'
     ledger.transactions[2].summary = '本人储蓄转出'
+    expect(internalTransferIds(ledger).size).toBe(0)
+    ledger.annotations[2].nature = 'internal_transfer'
+    ledger.annotations[3].nature = 'internal_transfer'
+    ledger.links.push({ linkId: 'old-transfer', type: 'transfer', txIds: ['tx-2', 'tx-3'], status: 'confirmed', revision: 1, createdAt: '2026-01-03' })
     expect(internalTransferIds(ledger).size).toBe(0)
     ledger.transactions.push({ ...ledger.transactions[3], txId: 'competing' })
     expect(internalTransferIds(ledger).size).toBe(0)
