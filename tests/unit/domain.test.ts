@@ -346,24 +346,25 @@ describe('标准 XLSX 导出', () => {
   })
 })
 describe('关联与余额核对', () => {
-  it('本人收付款姓名精确匹配，并排除唯一对应的另一账户交易', () => {
+  it('仅排除明确本人姓名的交易，保留同额的真实收入', () => {
     const { ledger, filter } = sample()
     ledger.annotations[2].nature = 'unknown'
     ledger.annotations[3].nature = 'unknown'
     ledger.transactions[2].counterpartyName = '收款人：余震宇 (尾号1234)'
-    expect([...internalTransferIds(ledger)].sort()).toEqual(['tx-2', 'tx-3'])
-    expect(aggregate(ledger, filter).excludedTransferCount).toBe(2)
+    ledger.transactions[3].counterpartyName = '余朝门'
+    expect([...internalTransferIds(ledger)]).toEqual(['tx-2'])
+    expect(aggregate(ledger, filter).inflow.toFixed(2)).toBe('1210.00')
     ledger.transactions.push({ ...ledger.transactions[3], txId: 'competing' })
     expect([...internalTransferIds(ledger)]).toEqual(['tx-2'])
     ledger.transactions[2].counterpartyName = '余震宇商店'
     expect(internalTransferIds(ledger).size).toBe(0)
   })
-  it('仅自动剔除有自有账户证据且唯一匹配的互转两端', () => {
+  it('相同金额和自有账户线索只产生候选，不自动剔除收入', () => {
     const { ledger } = sample()
     ledger.annotations[2].nature = 'unknown'
     ledger.annotations[3].nature = 'unknown'
     ledger.transactions[2].summary = '本人储蓄转出'
-    expect([...internalTransferIds(ledger)].sort()).toEqual(['tx-2', 'tx-3'])
+    expect(internalTransferIds(ledger).size).toBe(0)
     ledger.transactions.push({ ...ledger.transactions[3], txId: 'competing' })
     expect(internalTransferIds(ledger).size).toBe(0)
   })

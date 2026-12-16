@@ -102,33 +102,8 @@ export function internalTransferIds(ledger: Ledger): Set<string> {
       .map((tx) => tx.txId),
   )
   for (const id of named) excluded.add(id)
-  const incoming = new Map<string, Transaction[]>()
-  for (const tx of ledger.transactions.filter((item) => accounts.has(item.accountId) && moneyDecimal(item.amount).gt(0))) {
-    const key = `${tx.currency}|${tx.amount.minor}|${tx.bookingDate}`
-    const matches = incoming.get(key) ?? []
-    matches.push(tx)
-    incoming.set(key, matches)
-  }
-  const namedPairs = new Map<string, { from: Transaction; to: Transaction }>()
-  for (const from of ledger.transactions.filter((item) => accounts.has(item.accountId) && moneyDecimal(item.amount).lt(0)))
-    for (const date of [addDays(from.bookingDate, -1), from.bookingDate, addDays(from.bookingDate, 1)])
-      for (const to of incoming.get(`${from.currency}|${new Decimal(from.amount.minor).negated().toFixed(0)}|${date}`) ?? [])
-        if ((named.has(from.txId) || named.has(to.txId)) && validPair(from, to))
-          namedPairs.set(`${from.txId}|${to.txId}`, { from, to })
-  const namedIncidence = new Map<string, number>()
-  for (const { from, to } of namedPairs.values()) {
-    namedIncidence.set(from.txId, (namedIncidence.get(from.txId) ?? 0) + 1)
-    namedIncidence.set(to.txId, (namedIncidence.get(to.txId) ?? 0) + 1)
-  }
-  for (const { from, to } of namedPairs.values())
-    if (namedIncidence.get(from.txId) === 1 && namedIncidence.get(to.txId) === 1) {
-      excluded.add(from.txId)
-      excluded.add(to.txId)
-    }
   const annotations = new Map(ledger.annotations.map((item) => [item.txId, item]))
   const candidates = new Map<string, { from: Transaction; to: Transaction }>()
-  for (const item of transferCandidates(ledger))
-    candidates.set(`${item.from.txId}|${item.to.txId}`, item)
   const marked = ledger.transactions.filter((tx) => {
     const annotation = annotations.get(tx.txId)
     return accounts.has(tx.accountId) && annotation?.nature === 'internal_transfer' && annotation.manualLocked && !excluded.has(tx.txId)
