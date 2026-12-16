@@ -15,7 +15,7 @@ import {
   type PreviewRow,
 } from '../../src/domain/import'
 import { latestBalanceTransaction } from '../../src/domain/balances'
-import { balanceChecks, refundCandidates, transferCandidates } from '../../src/domain/reconciliation'
+import { balanceChecks, internalTransferIds, refundCandidates, transferCandidates } from '../../src/domain/reconciliation'
 import { demoLedger, emptyLedger } from '../../src/fixtures/demo'
 import type { Account, Annotation, DateFilter, Ledger, Nature, Transaction } from '../../src/domain/types'
 
@@ -145,29 +145,30 @@ describe('统一统计引擎', () => {
     const { ledger, filter } = sample()
     const a = aggregate(ledger, filter)
     expect(a.rows).toHaveLength(10)
-    expect(a.inflow.toFixed(2)).toBe('1210.00')
-    expect(a.outflow.toFixed(2)).toBe('435.00')
+    expect(a.inflow.toFixed(2)).toBe('1010.00')
+    expect(a.outflow.toFixed(2)).toBe('235.00')
     expect(a.netFlow.toFixed(2)).toBe('775.00')
-    expect(a.income.toFixed(2)).toBe('1210.00')
-    expect(a.gross.toFixed(2)).toBe('435.00')
+    expect(a.income.toFixed(2)).toBe('1010.00')
+    expect(a.gross.toFixed(2)).toBe('235.00')
     expect(a.refund.toFixed(2)).toBe('10.00')
-    expect(a.netExpense.toFixed(2)).toBe('435.00')
+    expect(a.netExpense.toFixed(2)).toBe('235.00')
     expect(a.surplus.toFixed(2)).toBe('775.00')
-    expect(a.savingsRate?.mul(100).toFixed(0)).toBe('64')
-    expect(a.expenseCount).toBe(7)
+    expect(a.savingsRate?.mul(100).toFixed(0)).toBe('77')
+    expect(a.expenseCount).toBe(6)
+    expect(a.excludedTransferCount).toBe(2)
     expect(a.unknownOutflow.toFixed(2)).toBe('15.00')
     expect(a.categories.get('meals')?.amount.toFixed(2)).toBe('90.00')
     expect(a.categories.get('transport')?.amount.toFixed(2)).toBe('30.00')
-    expect(a.categories.get('uncategorized')?.amount.toFixed(2)).toBe('315.00')
+    expect(a.categories.get('uncategorized')?.amount.toFixed(2)).toBe('115.00')
     expect(a.confirmedDays).toBe(5)
-    expect(a.dailyAverage?.toFixed(2)).toBe('87.00')
-    expect(a.median?.toFixed(2)).toBe('40.00')
+    expect(a.dailyAverage?.toFixed(2)).toBe('47.00')
+    expect(a.median?.toFixed(2)).toBe('35.00')
   })
   it('币种隔离、无收入比率为 N/A、未覆盖日为空', () => {
     const { ledger, filter } = sample()
     const usd = { ...ledger.transactions[0], txId: 'usd', currency: 'USD', amount: parseMoney('50', 'USD') }
     ledger.transactions.push(usd)
-    expect(aggregate(ledger, filter).inflow.toFixed(2)).toBe('1210.00')
+    expect(aggregate(ledger, filter).inflow.toFixed(2)).toBe('1010.00')
     filter.from = '2026-01-04'
     filter.to = '2026-01-06'
     const a = aggregate(ledger, filter)
@@ -178,9 +179,9 @@ describe('统一统计引擎', () => {
     const { ledger, filter } = sample()
     const a = aggregate(ledger, filter)
     const c13 = chartDataset('C13', a, ledger, filter)
-    expect(c13.rows.reduce((s, x) => s + x.value, 0)).toBe(435)
+    expect(c13.rows.reduce((s, x) => s + x.value, 0)).toBe(235)
     const c26 = chartDataset('C26', a, ledger, filter)
-    expect(c26.rows.reduce((s, x) => s + x.value, 0)).toBe(7)
+    expect(c26.rows.reduce((s, x) => s + x.value, 0)).toBe(6)
     expect(p0Charts.length).toBeGreaterThan(30)
   })
   it('全部 P0 图表在固定合成账本下可生成数据或解释空状态', () => {
@@ -313,7 +314,7 @@ describe('备份', () => {
     const { ledger, filter } = sample()
     const input = JSON.parse(await backupBlob(ledger).text())
     const restored = validateBackup(input)
-    expect(aggregate(restored, filter).netExpense.toFixed(2)).toBe('435.00')
+    expect(aggregate(restored, filter).netExpense.toFixed(2)).toBe('235.00')
     input.transactions[0].accountId = 'missing'
     expect(() => validateBackup(input)).toThrow('引用')
     input.transactions[0].accountId = 'A'
@@ -341,6 +342,27 @@ describe('标准 XLSX 导出', () => {
   })
 })
 describe('关联与余额核对', () => {
+  it('本人收付款姓名精确匹配，并排除唯一对应的另一账户交易', () => {
+    const { ledger, filter } = sample()
+    ledger.annotations[2].nature = 'unknown'
+    ledger.annotations[3].nature = 'unknown'
+    ledger.transactions[2].counterpartyName = '余震宇'
+    expect([...internalTransferIds(ledger)].sort()).toEqual(['tx-2', 'tx-3'])
+    expect(aggregate(ledger, filter).excludedTransferCount).toBe(2)
+    ledger.transactions.push({ ...ledger.transactions[3], txId: 'competing' })
+    expect([...internalTransferIds(ledger)]).toEqual(['tx-2'])
+    ledger.transactions[2].counterpartyName = '余震宇商店'
+    expect(internalTransferIds(ledger).size).toBe(0)
+  })
+  it('仅自动剔除有自有账户证据且唯一匹配的互转两端', () => {
+    const { ledger } = sample()
+    ledger.annotations[2].nature = 'unknown'
+    ledger.annotations[3].nature = 'unknown'
+    ledger.transactions[2].summary = '本人储蓄转出'
+    expect([...internalTransferIds(ledger)].sort()).toEqual(['tx-2', 'tx-3'])
+    ledger.transactions.push({ ...ledger.transactions[3], txId: 'competing' })
+    expect(internalTransferIds(ledger).size).toBe(0)
+  })
   it('只有额外自有账户证据才提出互转候选', () => {
     const { ledger } = sample()
     expect(transferCandidates(ledger)).toHaveLength(0)

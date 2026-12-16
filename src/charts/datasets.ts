@@ -221,7 +221,7 @@ function balanceRows(ledger: Ledger, filter: DateFilter): Analytics['rows'] {
 function monthlyCategory(analytics: Analytics, ledger: Ledger, percent: boolean, line = false): ChartView {
   const months = analytics.monthly.map((x) => x.key)
   const byCategory = new Map<string, Map<string, Decimal>>()
-  for (const { tx, annotation } of analytics.rows)
+  for (const { tx, annotation } of analytics.flowRows)
     if (moneyDecimal(tx.amount).lt(0)) {
       const parent =
         ledger.categories.find((c) => c.categoryId === annotation?.categoryId)?.parentId ??
@@ -574,7 +574,7 @@ export function chartDataset(
     case 'C24': {
       const matrix = new Map<string, number>()
       let count = 0
-      for (const { tx } of analytics.rows)
+      for (const { tx } of analytics.flowRows)
         if (moneyDecimal(tx.amount).lt(0) && tx.transactionTime) {
           const day = new Date(`${tx.bookingDate}T00:00:00Z`).getUTCDay()
           const key = `${day === 0 ? 6 : day - 1}-${Number(tx.transactionTime.slice(0, 2))}`
@@ -623,7 +623,7 @@ export function chartDataset(
     case 'C26': {
       const bounds = [0, 20, 50, 100, 200, 500, 1000, Infinity]
       const counts = Array(7).fill(0) as number[]
-      for (const { tx } of analytics.rows)
+      for (const { tx } of analytics.flowRows)
         if (moneyDecimal(tx.amount).lt(0)) {
           const v = n(moneyDecimal(tx.amount).abs())
           const i = bounds.findIndex((b, j) => j < bounds.length - 1 && v >= b && v < bounds[j + 1])
@@ -642,7 +642,7 @@ export function chartDataset(
       )
     }
     case 'C28': {
-      const rows = analytics.rows
+      const rows = analytics.flowRows
         .filter(({ tx }) => moneyDecimal(tx.amount).lt(0))
         .map(({ tx }) => ({ label: tx.bookingDate, value: n(moneyDecimal(tx.amount).abs()) }))
       return view(
@@ -657,7 +657,7 @@ export function chartDataset(
       )
     }
     case 'C29': {
-      const rows = analytics.rows
+      const rows = analytics.flowRows
         .filter(({ tx }) => moneyDecimal(tx.amount).lt(0))
         .map(({ tx }) => ({
           label: `${tx.bookingDate} · ${tx.counterpartyName || tx.summary || '未知'}`,
@@ -698,7 +698,7 @@ export function chartDataset(
       const merchant = [...analytics.merchants].sort((a, b) => b[1].amount.comparedTo(a[1].amount))[0]?.[0]
       const rows = m.map((b) => ({
         label: b.key,
-        value: analytics.rows
+        value: analytics.flowRows
           .filter(
             ({ tx }) =>
               tx.counterpartyName === merchant &&

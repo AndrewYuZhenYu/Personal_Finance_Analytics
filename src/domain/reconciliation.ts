@@ -71,6 +71,84 @@ export function transferCandidates(ledger: Ledger): TransferCandidate[] {
   }
   return out.sort((a, b) => b.score - a.score)
 }
+export function internalTransferIds(ledger: Ledger): Set<string> {
+  const accounts = new Set(ledger.accounts.filter((account) => account.ownerType === 'self').map((account) => account.accountId))
+  const transactions = new Map(ledger.transactions.map((tx) => [tx.txId, tx]))
+  const excluded = new Set<string>()
+  const validPair = (from: Transaction, to: Transaction, maxGap = 1) =>
+    from.accountId !== to.accountId && accounts.has(from.accountId) && accounts.has(to.accountId) &&
+    from.currency === to.currency && moneyDecimal(from.amount).lt(0) &&
+    moneyDecimal(from.amount).negated().eq(moneyDecimal(to.amount)) &&
+    Math.abs(daysBetween(from.bookingDate, to.bookingDate)) <= maxGap
+  for (const link of ledger.links.filter((item) => item.type === 'transfer' && item.status === 'confirmed')) {
+    if (link.txIds.length !== 2) continue
+    const pair = link.txIds.map((id) => transactions.get(id))
+    if (!pair[0] || !pair[1]) continue
+    if (validPair(pair[0], pair[1], Infinity) || validPair(pair[1], pair[0], Infinity))
+      for (const id of link.txIds) excluded.add(id)
+  }
+  const ownName = '余震宇'
+  const named = new Set(
+    ledger.transactions
+      .filter((tx) => accounts.has(tx.accountId) && tx.counterpartyName.normalize('NFKC').replace(/\s+/g, '') === ownName)
+      .map((tx) => tx.txId),
+  )
+  for (const id of named) excluded.add(id)
+  const incoming = new Map<string, Transaction[]>()
+  for (const tx of ledger.transactions.filter((item) => accounts.has(item.accountId) && moneyDecimal(item.amount).gt(0))) {
+    const key = `${tx.currency}|${tx.amount.minor}|${tx.bookingDate}`
+    const matches = incoming.get(key) ?? []
+    matches.push(tx)
+    incoming.set(key, matches)
+  }
+  const namedPairs = new Map<string, { from: Transaction; to: Transaction }>()
+  for (const from of ledger.transactions.filter((item) => accounts.has(item.accountId) && moneyDecimal(item.amount).lt(0)))
+    for (const date of [addDays(from.bookingDate, -1), from.bookingDate, addDays(from.bookingDate, 1)])
+      for (const to of incoming.get(`${from.currency}|${new Decimal(from.amount.minor).negated().toFixed(0)}|${date}`) ?? [])
+        if ((named.has(from.txId) || named.has(to.txId)) && validPair(from, to))
+          namedPairs.set(`${from.txId}|${to.txId}`, { from, to })
+  const namedIncidence = new Map<string, number>()
+  for (const { from, to } of namedPairs.values()) {
+    namedIncidence.set(from.txId, (namedIncidence.get(from.txId) ?? 0) + 1)
+    namedIncidence.set(to.txId, (namedIncidence.get(to.txId) ?? 0) + 1)
+  }
+  for (const { from, to } of namedPairs.values())
+    if (namedIncidence.get(from.txId) === 1 && namedIncidence.get(to.txId) === 1) {
+      excluded.add(from.txId)
+      excluded.add(to.txId)
+    }
+  const annotations = new Map(ledger.annotations.map((item) => [item.txId, item]))
+  const candidates = new Map<string, { from: Transaction; to: Transaction }>()
+  for (const item of transferCandidates(ledger))
+    candidates.set(`${item.from.txId}|${item.to.txId}`, item)
+  const marked = ledger.transactions.filter((tx) => {
+    const annotation = annotations.get(tx.txId)
+    return accounts.has(tx.accountId) && annotation?.nature === 'internal_transfer' && annotation.manualLocked && !excluded.has(tx.txId)
+  })
+  const markedIncoming = new Map<string, Transaction[]>()
+  for (const tx of marked.filter((item) => moneyDecimal(item.amount).gt(0))) {
+    const key = `${tx.currency}|${tx.amount.minor}|${tx.bookingDate}`
+    const matches = markedIncoming.get(key) ?? []
+    matches.push(tx)
+    markedIncoming.set(key, matches)
+  }
+  for (const from of marked.filter((tx) => moneyDecimal(tx.amount).lt(0)))
+    for (const date of [addDays(from.bookingDate, -1), from.bookingDate, addDays(from.bookingDate, 1)])
+      for (const to of markedIncoming.get(`${from.currency}|${new Decimal(from.amount.minor).negated().toFixed(0)}|${date}`) ?? [])
+        if (validPair(from, to)) candidates.set(`${from.txId}|${to.txId}`, { from, to })
+  const incidence = new Map<string, number>()
+  for (const { from, to } of candidates.values()) {
+    if (excluded.has(from.txId) || excluded.has(to.txId)) continue
+    incidence.set(from.txId, (incidence.get(from.txId) ?? 0) + 1)
+    incidence.set(to.txId, (incidence.get(to.txId) ?? 0) + 1)
+  }
+  for (const { from, to } of candidates.values())
+    if (incidence.get(from.txId) === 1 && incidence.get(to.txId) === 1) {
+      excluded.add(from.txId)
+      excluded.add(to.txId)
+    }
+  return excluded
+}
 export function refundCandidates(ledger: Ledger): RefundCandidate[] {
   const annotations = new Map(ledger.annotations.map((a) => [a.txId, a]))
   const confirmed = new Set(

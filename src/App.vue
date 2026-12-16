@@ -696,19 +696,19 @@ function openDrillTransaction(tx: Transaction) {
           ><div class="kpi-grid">
             <div class="kpi-card featured">
               <span>收入（正数）</span><strong>{{ amount(store.analytics.inflow) }}</strong
-              ><small>所有正数交易金额相加</small>
+              ><small>正数交易相加，已排除本人账户互转</small>
             </div>
             <div class="kpi-card">
               <span>支出（负数）</span><strong>{{ amount(store.analytics.outflow) }}</strong
-              ><small>{{ store.analytics.expenseCount }} 笔负数交易</small>
+              ><small>{{ store.analytics.expenseCount }} 笔负数交易，已排除本人账户互转</small>
             </div>
             <div class="kpi-card">
               <span>交易笔数</span><strong>{{ store.analytics.rows.length }} 笔</strong
-              ><small>当前筛选范围</small>
+              ><small>其中 {{ store.analytics.excludedTransferCount }} 笔本人互转不计收支</small>
             </div>
             <div class="kpi-card">
               <span>结余</span><strong>{{ amount(store.analytics.surplus) }}</strong
-              ><small>正数与负数交易金额相加</small>
+              ><small>收入与支出相加，已排除本人账户互转</small>
             </div>
             <div class="kpi-card">
               <span>日均支出</span
@@ -818,9 +818,9 @@ function openDrillTransaction(tx: Transaction) {
         <template v-else-if="page === 'cashflow'"
           ><div class="metric-ribbon">
             <span
-              >资金流入 <b>{{ amount(store.analytics.inflow) }}</b></span
+              >收入（已排除本人互转） <b>{{ amount(store.analytics.inflow) }}</b></span
             ><span
-              >资金流出 <b>{{ amount(store.analytics.outflow) }}</b></span
+              >支出（已排除本人互转） <b>{{ amount(store.analytics.outflow) }}</b></span
             ><span
               >交易笔数 <b>{{ store.analytics.rows.length }} 笔</b></span
             ><span

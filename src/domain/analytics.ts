@@ -3,6 +3,7 @@ import { datesBetween, monthKey, weekKey, yearKey } from './dates'
 import { moneyDecimal } from './money'
 import { parentCategory } from './categories'
 import { latestBalanceTransaction } from './balances'
+import { internalTransferIds } from './reconciliation'
 import type { Annotation, Category, Coverage, DateFilter, Ledger, Transaction } from './types'
 
 export type Joined = { tx: Transaction; annotation: Annotation | undefined }
@@ -75,6 +76,8 @@ function isCovered(date: string, coverage: Coverage[], accountIds: string[], cur
 }
 export function aggregate(ledger: Ledger, filter: DateFilter) {
   const rows = selected(ledger, filter)
+  const transfers = internalTransferIds(ledger)
+  const flowRows = rows.filter(({ tx }) => !transfers.has(tx.txId))
   const daily = new Map<string, Bucket>(),
     monthly = new Map<string, Bucket>(),
     weekly = new Map<string, Bucket>(),
@@ -123,6 +126,8 @@ export function aggregate(ledger: Ledger, filter: DateFilter) {
       }
       return b
     })
+    for (const b of buckets) b.count++
+    if (transfers.has(tx.txId)) continue
     const account = accounts.get(tx.accountId)
     const bankKey = account?.bankName ?? '未知银行'
     for (const [key, map] of [
@@ -146,7 +151,6 @@ export function aggregate(ledger: Ledger, filter: DateFilter) {
       outflow = outflow.plus(abs)
       for (const b of buckets) b.outflow = b.outflow.plus(abs)
     }
-    for (const b of buckets) b.count++
     if (amount.gt(0)) {
       income = income.plus(amount)
       for (const b of buckets) b.income = b.income.plus(amount)
@@ -251,6 +255,8 @@ export function aggregate(ledger: Ledger, filter: DateFilter) {
     })
   return {
     rows,
+    flowRows,
+    excludedTransferCount: rows.length - flowRows.length,
     inflow,
     outflow,
     netFlow: inflow.minus(outflow),
