@@ -7,9 +7,21 @@ const store = useLedgerStore()
 const transfers = computed(() => transferCandidates(store.ledger))
 const checks = computed(() => balanceChecks(store.ledger))
 const message = ref('')
-const transferPage = ref(1), balancePage = ref(1), saving = ref(false)
-watch(()=>transfers.value.length,count=>{transferPage.value=Math.min(transferPage.value,Math.max(1,Math.ceil(count/100)))})
-watch(()=>checks.value.length,count=>{balancePage.value=Math.min(balancePage.value,Math.max(1,Math.ceil(count/100)))})
+const transferPage = ref(1),
+  balancePage = ref(1),
+  saving = ref(false)
+watch(
+  () => transfers.value.length,
+  (count) => {
+    transferPage.value = Math.min(transferPage.value, Math.max(1, Math.ceil(count / 100)))
+  },
+)
+watch(
+  () => checks.value.length,
+  (count) => {
+    balancePage.value = Math.min(balancePage.value, Math.max(1, Math.ceil(count / 100)))
+  },
+)
 async function link(type: 'transfer' | 'refund', ids: string[]) {
   if (saving.value) return
   saving.value = true
@@ -18,7 +30,9 @@ async function link(type: 'transfer' | 'refund', ids: string[]) {
     message.value = type === 'refund' ? '退款分配已处理，实际收支按有效额重算' : '辅助关联已保存'
   } catch (e) {
     message.value = e instanceof Error ? e.message : '确认失败'
-  } finally { saving.value = false }
+  } finally {
+    saving.value = false
+  }
 }
 function label(id: string) {
   return store.ledger.accounts.find((a) => a.accountId === id)?.displayName ?? id
@@ -49,12 +63,21 @@ function label(id: string) {
           {{ store.ledger.settings.privacy ? '••••' : candidate.reasons.join('；') }}</span
         >
       </div>
-      <button class="ghost" type="button" :disabled="saving" @click="link('transfer', [candidate.from.txId, candidate.to.txId])">
+      <button
+        class="ghost"
+        type="button"
+        :disabled="saving"
+        @click="link('transfer', [candidate.from.txId, candidate.to.txId])"
+      >
         确认互转
       </button>
     </div>
     <div v-if="!transfers.length" class="empty-small">暂无具有对手证据的自有账户转账候选。</div>
-    <div class="pagination"><button :disabled="transferPage <= 1" @click="transferPage--">上一页</button><span>{{ transferPage }} / {{ Math.max(1, Math.ceil(transfers.length / 100)) }}</span><button :disabled="transferPage * 100 >= transfers.length" @click="transferPage++">下一页</button></div>
+    <div class="pagination">
+      <button :disabled="transferPage <= 1" @click="transferPage--">上一页</button
+      ><span>{{ transferPage }} / {{ Math.max(1, Math.ceil(transfers.length / 100)) }}</span
+      ><button :disabled="transferPage * 100 >= transfers.length" @click="transferPage++">下一页</button>
+    </div>
     <p>退款抵扣请使用独立“退款核对”标签；这里的转账关联仅作辅助记录。</p>
     <h3>余额链 · {{ checks.length }} 对</h3>
     <div class="stat-strip">
@@ -82,12 +105,18 @@ function label(id: string) {
             <td>{{ label(c.accountId) }}</td>
             <td>{{ c.previousId.slice(0, 8) }} → {{ c.currentId.slice(0, 8) }}</td>
             <td>{{ c.status }}</td>
-            <td>{{ store.ledger.settings.privacy ? '••••' : c.status === 'difference' ? c.difference : '—' }}</td>
+            <td>
+              {{ store.ledger.settings.privacy ? '••••' : c.status === 'difference' ? c.difference : '—' }}
+            </td>
             <td>{{ c.reason }}</td>
           </tr>
         </tbody>
       </table>
     </div>
-<div class="pagination"><button :disabled="balancePage <= 1" @click="balancePage--">上一页</button><span>{{ balancePage }} / {{ Math.max(1, Math.ceil(checks.length / 100)) }}</span><button :disabled="balancePage * 100 >= checks.length" @click="balancePage++">下一页</button></div>
+    <div class="pagination">
+      <button :disabled="balancePage <= 1" @click="balancePage--">上一页</button
+      ><span>{{ balancePage }} / {{ Math.max(1, Math.ceil(checks.length / 100)) }}</span
+      ><button :disabled="balancePage * 100 >= checks.length" @click="balancePage++">下一页</button>
+    </div>
   </section>
 </template>

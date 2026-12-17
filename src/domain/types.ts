@@ -100,8 +100,18 @@ export type Rule = {
   updatedAt: string
 }
 export type RefundAllocation = {
-  refundTxId:string; purchaseTxId:string; allocatedMinor:string; currency:string; evidence:string; algorithmVersion:string
-  status:'confirmed'|'revoked'|'rejected'; revision:number; mode:'manual'|'high-confidence'; confirmedAt:string; purchaseFact?:string; refundFact?:string
+  refundTxId: string
+  purchaseTxId: string
+  allocatedMinor: string
+  currency: string
+  evidence: string
+  algorithmVersion: string
+  status: 'confirmed' | 'revoked' | 'rejected'
+  revision: number
+  mode: 'manual' | 'high-confidence'
+  confirmedAt: string
+  purchaseFact?: string
+  refundFact?: string
 }
 export type Link = {
   linkId: string

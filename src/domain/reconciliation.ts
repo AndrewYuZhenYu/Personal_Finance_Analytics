@@ -1,4 +1,4 @@
-import {getRefundState} from './refunds'
+import { getRefundState } from './refunds'
 import { deriveTransactionFacts } from './transactionFacts'
 import { addDays, daysBetween } from './dates'
 import { moneyDecimal } from './money'
@@ -74,12 +74,20 @@ export function transferCandidates(ledger: Ledger): TransferCandidate[] {
   return out.sort((a, b) => b.score - a.score)
 }
 export function internalTransferIds(ledger: Ledger): Set<string> {
-  const annotations = new Map(ledger.annotations.map(a=>[a.txId,a]))
-  return new Set(ledger.transactions
-    .filter(tx => deriveTransactionFacts(tx, ledger.settings.ownerName, annotations.get(tx.txId)).ownTransfer)
-    .map(tx => tx.txId))
+  const annotations = new Map(ledger.annotations.map((a) => [a.txId, a]))
+  return new Set(
+    ledger.transactions
+      .filter(
+        (tx) => deriveTransactionFacts(tx, ledger.settings.ownerName, annotations.get(tx.txId)).ownTransfer,
+      )
+      .map((tx) => tx.txId),
+  )
 }
-export function refundCandidates(ledger:Ledger):RefundCandidate[]{return getRefundState(ledger).candidates.filter(c=>c.purchases.length===1).map(c=>({expense:c.purchases[0]!,refund:c.refund,reasons:c.evidence}))}
+export function refundCandidates(ledger: Ledger): RefundCandidate[] {
+  return getRefundState(ledger)
+    .candidates.filter((c) => c.purchases.length === 1)
+    .map((c) => ({ expense: c.purchases[0]!, refund: c.refund, reasons: c.evidence }))
+}
 export function balanceChecks(ledger: Ledger): BalanceCheck[] {
   const groups = new Map<string, Transaction[]>()
   for (const tx of ledger.transactions) {
@@ -116,7 +124,10 @@ export function balanceChecks(ledger: Ledger): BalanceCheck[] {
         !prev.balance ||
         !current.balance ||
         !covered ||
-        (prev.bookingDate === current.bookingDate && (!prev.transactionTime || !current.transactionTime || prev.transactionTime === current.transactionTime))
+        (prev.bookingDate === current.bookingDate &&
+          (!prev.transactionTime ||
+            !current.transactionTime ||
+            prev.transactionTime === current.transactionTime))
       ) {
         result.push({
           ...base,

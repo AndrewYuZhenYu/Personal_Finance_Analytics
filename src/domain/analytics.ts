@@ -1,5 +1,10 @@
-import { analysisRow, getRefundState, type AnalysisRow } from './refunds'
-import { deriveTransactionFacts, effectiveExpenseCategory, needsExpenseCategory, summarizeOwnTransfers } from './transactionFacts'
+import { analysisRow, getRefundState, type RefundCandidate, type AnalysisRow } from './refunds'
+import {
+  deriveTransactionFacts,
+  effectiveExpenseCategory,
+  needsExpenseCategory,
+  summarizeOwnTransfers,
+} from './transactionFacts'
 import Decimal from 'decimal.js'
 import { datesBetween, daysBetween, monthKey, weekKey, yearKey } from './dates'
 import { moneyDecimal } from './money'
@@ -56,8 +61,20 @@ export function selected(ledger: Ledger, filter: DateFilter, local = false): Joi
       if (filter.cashflow === 'included' && !facts.included) return false
       if (filter.cashflow === 'excluded' && !facts.excluded) return false
       if (filter.cashflow === 'manual' && !facts.manuallyExcluded) return false
-      if (filter.direction && (filter.direction === 'own' ? !facts.ownTransfer : facts.ownTransfer || facts.direction !== filter.direction)) return false
-      const effectiveCategory = facts.excluded ? '__excluded__' : facts.direction === 'outflow' ? effectiveExpenseCategory(tx,a,ledger.categories,ledger.settings.ownerName) : ledger.categories.find(category=>category.categoryId === a?.categoryId && category.kind === 'income')?.categoryId ?? ''
+      if (
+        filter.direction &&
+        (filter.direction === 'own'
+          ? !facts.ownTransfer
+          : facts.ownTransfer || facts.direction !== filter.direction)
+      )
+        return false
+      const effectiveCategory = facts.excluded
+        ? '__excluded__'
+        : facts.direction === 'outflow'
+          ? effectiveExpenseCategory(tx, a, ledger.categories, ledger.settings.ownerName)
+          : (ledger.categories.find(
+              (category) => category.categoryId === a?.categoryId && category.kind === 'income',
+            )?.categoryId ?? '')
       if (
         filter.categoryId &&
         effectiveCategory !== filter.categoryId &&
@@ -68,14 +85,19 @@ export function selected(ledger: Ledger, filter: DateFilter, local = false): Joi
       const query = filter.search.trim().toLowerCase()
       if (
         query &&
-        ![tx.summary, tx.counterpartyName, tx.sourceRemark, a?.merchantKey ?? '', tx.reference, a?.userNote ?? ''].some((s) =>
-          (s ?? '').toLowerCase().includes(query),
-        )
+        ![
+          tx.summary,
+          tx.counterpartyName,
+          tx.sourceRemark,
+          a?.merchantKey ?? '',
+          tx.reference,
+          a?.userNote ?? '',
+        ].some((s) => (s ?? '').toLowerCase().includes(query))
       )
         return false
       return true
     })
-    .map((tx) => analysisRow(tx,annotations.get(tx.txId),ledger.settings.ownerName,refundIndex))
+    .map((tx) => analysisRow(tx, annotations.get(tx.txId), ledger.settings.ownerName, refundIndex))
 }
 function isCovered(date: string, coverage: Coverage[], accountIds: string[], currency: string): boolean {
   if (!accountIds.length) return false
@@ -90,15 +112,23 @@ function isCovered(date: string, coverage: Coverage[], accountIds: string[], cur
     ),
   )
 }
-export function aggregate(ledger: Ledger, filter: DateFilter) {
+export function aggregate(ledger: Ledger, filter: DateFilter, candidateOverride?: RefundCandidate[]) {
   const rows = selected(ledger, filter)
   const transfers = internalTransferIds(ledger)
-  const flowRows = rows.filter(row=>!row.effectiveSigned.isZero())
-  const excludedRows = rows.filter(({tx,annotation})=>deriveTransactionFacts(tx,ledger.settings.ownerName,annotation).excluded)
-  const excludedInflow = excludedRows.reduce((sum,{tx})=>moneyDecimal(tx.amount).gt(0) ? sum.plus(moneyDecimal(tx.amount)) : sum,zero())
-  const excludedOutflow = excludedRows.reduce((sum,{tx})=>moneyDecimal(tx.amount).lt(0) ? sum.plus(moneyDecimal(tx.amount).abs()) : sum,zero())
-  const expenseRows = flowRows.filter(row=>row.effectiveSigned.lt(0))
-  const incomeRows = flowRows.filter(row=>row.effectiveSigned.gt(0))
+  const flowRows = rows.filter((row) => !row.effectiveSigned.isZero())
+  const excludedRows = rows.filter(
+    ({ tx, annotation }) => deriveTransactionFacts(tx, ledger.settings.ownerName, annotation).excluded,
+  )
+  const excludedInflow = excludedRows.reduce(
+    (sum, { tx }) => (moneyDecimal(tx.amount).gt(0) ? sum.plus(moneyDecimal(tx.amount)) : sum),
+    zero(),
+  )
+  const excludedOutflow = excludedRows.reduce(
+    (sum, { tx }) => (moneyDecimal(tx.amount).lt(0) ? sum.plus(moneyDecimal(tx.amount).abs()) : sum),
+    zero(),
+  )
+  const expenseRows = flowRows.filter((row) => row.effectiveSigned.lt(0))
+  const incomeRows = flowRows.filter((row) => row.effectiveSigned.gt(0))
   const daily = new Map<string, Bucket>(),
     monthly = new Map<string, Bucket>(),
     weekly = new Map<string, Bucket>(),
@@ -124,15 +154,25 @@ export function aggregate(ledger: Ledger, filter: DateFilter) {
     refundCount = 0
   const accounts = new Map(ledger.accounts.map((a) => [a.accountId, a]))
   const refundState = getRefundState(ledger)
-  const rawMonthlyMap = new Map<string,{key:string;inflow:Decimal;outflow:Decimal;count:number}>()
-  let rawInflow=zero(),rawOutflow=zero()
-  for (const {tx,rawSigned} of rows) {
-    const key=monthKey(tx.bookingDate), b=rawMonthlyMap.get(key) ?? {key,inflow:zero(),outflow:zero(),count:0};b.count++
-    if(rawSigned.gt(0)){rawInflow=rawInflow.plus(rawSigned);b.inflow=b.inflow.plus(rawSigned)}else if(rawSigned.lt(0)){rawOutflow=rawOutflow.plus(rawSigned.abs());b.outflow=b.outflow.plus(rawSigned.abs())}
-    rawMonthlyMap.set(key,b)
+  const rawMonthlyMap = new Map<string, { key: string; inflow: Decimal; outflow: Decimal; count: number }>()
+  let rawInflow = zero(),
+    rawOutflow = zero()
+  for (const { tx, rawSigned } of rows) {
+    const key = monthKey(tx.bookingDate),
+      b = rawMonthlyMap.get(key) ?? { key, inflow: zero(), outflow: zero(), count: 0 }
+    b.count++
+    if (rawSigned.gt(0)) {
+      rawInflow = rawInflow.plus(rawSigned)
+      b.inflow = b.inflow.plus(rawSigned)
+    } else if (rawSigned.lt(0)) {
+      rawOutflow = rawOutflow.plus(rawSigned.abs())
+      b.outflow = b.outflow.plus(rawSigned.abs())
+    }
+    rawMonthlyMap.set(key, b)
   }
   for (const { tx, annotation, effectiveSigned, refundAllocated } of rows) {
-    const amount = effectiveSigned, abs = amount.abs()
+    const amount = effectiveSigned,
+      abs = amount.abs()
     const dimensions = [
       [daily, tx.bookingDate],
       [weekly, weekKey(tx.bookingDate)],
@@ -147,12 +187,21 @@ export function aggregate(ledger: Ledger, filter: DateFilter) {
       }
       return b
     })
-    for (const b of buckets) { b.count++; b.refund=b.refund.plus(refundAllocated) }
-    refund=refund.plus(refundAllocated)
-    if(refundAllocated.gt(0))refundCount++
-    const facts = deriveTransactionFacts(tx,ledger.settings.ownerName,annotation)
+    for (const b of buckets) {
+      b.count++
+      b.refund = b.refund.plus(refundAllocated)
+    }
+    refund = refund.plus(refundAllocated)
+    if (refundAllocated.gt(0)) refundCount++
+    const facts = deriveTransactionFacts(tx, ledger.settings.ownerName, annotation)
     if (!facts.included || amount.isZero()) {
-      if (facts.excluded) for (const b of buckets) { b.excludedCount++; if (moneyDecimal(tx.amount).gt(0)) b.excludedInflow = b.excludedInflow.plus(moneyDecimal(tx.amount)); else if (moneyDecimal(tx.amount).lt(0)) b.excludedOutflow = b.excludedOutflow.plus(moneyDecimal(tx.amount).abs()) }
+      if (facts.excluded)
+        for (const b of buckets) {
+          b.excludedCount++
+          if (moneyDecimal(tx.amount).gt(0)) b.excludedInflow = b.excludedInflow.plus(moneyDecimal(tx.amount))
+          else if (moneyDecimal(tx.amount).lt(0))
+            b.excludedOutflow = b.excludedOutflow.plus(moneyDecimal(tx.amount).abs())
+        }
       continue
     }
     const account = accounts.get(tx.accountId)
@@ -181,7 +230,9 @@ export function aggregate(ledger: Ledger, filter: DateFilter) {
     if (amount.gt(0)) {
       income = income.plus(amount)
       for (const b of buckets) b.income = b.income.plus(amount)
-      const cat = ledger.categories.find(c=>c.categoryId === annotation?.categoryId && c.kind === 'income')?.categoryId ?? '未分类流入'
+      const cat =
+        ledger.categories.find((c) => c.categoryId === annotation?.categoryId && c.kind === 'income')
+          ?.categoryId ?? '未分类流入'
       revenueSources.set(cat, (revenueSources.get(cat) ?? zero()).plus(amount))
     }
     if (amount.lt(0)) {
@@ -217,16 +268,14 @@ export function aggregate(ledger: Ledger, filter: DateFilter) {
   const keys = Array.from(daily.keys()).sort()
   const from = filter.from || keys[0] || '',
     to = filter.to || keys.at(-1) || ''
-  const representedAccounts=new Set(ledger.transactions.filter(tx=>tx.currency===filter.currency).map(tx=>tx.accountId))
-  for(const coverage of ledger.coverage)if(coverage.currency===filter.currency)representedAccounts.add(coverage.accountId)
+  const representedAccounts = new Set(
+    ledger.transactions.filter((tx) => tx.currency === filter.currency).map((tx) => tx.accountId),
+  )
+  for (const coverage of ledger.coverage)
+    if (coverage.currency === filter.currency) representedAccounts.add(coverage.accountId)
   const chosenAccountIds = filter.accountIds.length
     ? filter.accountIds
-    : ledger.accounts
-        .filter(
-          (a) =>
-            representedAccounts.has(a.accountId),
-        )
-        .map((a) => a.accountId)
+    : ledger.accounts.filter((a) => representedAccounts.has(a.accountId)).map((a) => a.accountId)
   if (from && to)
     for (const date of datesBetween(from, to)) {
       let b = daily.get(date)
@@ -239,24 +288,39 @@ export function aggregate(ledger: Ledger, filter: DateFilter) {
   for (const date of daily.keys()) {
     const key = monthKey(date)
     if (!monthly.has(key)) monthly.set(key, bucket(key))
-    const week = weekKey(date), year = yearKey(date)
-    if (!weekly.has(week)) weekly.set(week,bucket(week))
-    if (!yearly.has(year)) yearly.set(year,bucket(year))
+    const week = weekKey(date),
+      year = yearKey(date)
+    if (!weekly.has(week)) weekly.set(week, bucket(week))
+    if (!yearly.has(year)) yearly.set(year, bucket(year))
   }
-  const selectedDays = from && to && from <= to ? daysBetween(from,to)+1 : 0
+  const selectedDays = from && to && from <= to ? daysBetween(from, to) + 1 : 0
   const rangeTruncated = selectedDays > 36526
   const orderedDaily = [...daily.values()].sort((a, b) => a.key.localeCompare(b.key))
   for (const b of [...orderedDaily, ...weekly.values(), ...monthly.values(), ...yearly.values()])
     b.net = b.gross
   const confirmedDays = orderedDaily.filter((b) => b.covered).length
-  let medianCache:Decimal|null|undefined
-  const readMedian=()=>{if(medianCache!==undefined)return medianCache;const sorted=expenseAmounts.slice().sort((a,b)=>a.comparedTo(b));medianCache=sorted.length?(sorted.length%2?sorted[(sorted.length-1)/2]!:sorted[sorted.length/2-1]!.plus(sorted[sorted.length/2]!).div(2)):null;return medianCache}
-  const latestByAccount=new Map<string,Ledger['transactions']>()
-  for(const tx of ledger.transactions){if(tx.currency!==filter.currency||!tx.balance||(filter.to&&tx.bookingDate>filter.to))continue;const list=latestByAccount.get(tx.accountId);if(!list||tx.bookingDate>list[0]!.bookingDate)latestByAccount.set(tx.accountId,[tx]);else if(tx.bookingDate===list[0]!.bookingDate)list.push(tx)}
+  let medianCache: Decimal | null | undefined
+  const readMedian = () => {
+    if (medianCache !== undefined) return medianCache
+    const sorted = expenseAmounts.slice().sort((a, b) => a.comparedTo(b))
+    medianCache = sorted.length
+      ? sorted.length % 2
+        ? sorted[(sorted.length - 1) / 2]!
+        : sorted[sorted.length / 2 - 1]!.plus(sorted[sorted.length / 2]!).div(2)
+      : null
+    return medianCache
+  }
+  const latestByAccount = new Map<string, Ledger['transactions']>()
+  for (const tx of ledger.transactions) {
+    if (tx.currency !== filter.currency || !tx.balance || (filter.to && tx.bookingDate > filter.to)) continue
+    const list = latestByAccount.get(tx.accountId)
+    if (!list || tx.bookingDate > list[0]!.bookingDate) latestByAccount.set(tx.accountId, [tx])
+    else if (tx.bookingDate === list[0]!.bookingDate) list.push(tx)
+  }
   const balances = ledger.accounts
     .filter((a) => chosenAccountIds.includes(a.accountId))
     .map((a) => {
-      const candidates = latestByAccount.get(a.accountId)??[]
+      const candidates = latestByAccount.get(a.accountId) ?? []
       const latestDate = candidates[0]?.bookingDate
       const last = latestBalanceTransaction(candidates.filter((t) => t.bookingDate === latestDate))
       const ambiguous = Boolean(latestDate && !last)
@@ -267,15 +331,20 @@ export function aggregate(ledger: Ledger, filter: DateFilter) {
         ambiguous,
       }
     })
+  const selectedIds = new Set(rows.map((row) => row.tx.txId))
   return {
     rows,
-    rawRows:rows,
-    rawInflow,rawOutflow,rawCount:rows.length,
-    rawMonthly:[...rawMonthlyMap.values()].sort((a,b)=>a.key.localeCompare(b.key)),
-    refundIndex:refundState.index,
-    pendingRefunds:refundState.candidates.filter(c=>rows.some(row=>row.tx.txId === c.refund.txId)),
-    fullRefundCount:rows.filter(row=>row.refundStatus === 'full').length,
-    partialRefundCount:rows.filter(row=>row.refundStatus === 'partial').length,
+    rawRows: rows,
+    rawInflow,
+    rawOutflow,
+    rawCount: rows.length,
+    rawMonthly: [...rawMonthlyMap.values()].sort((a, b) => a.key.localeCompare(b.key)),
+    refundIndex: refundState.index,
+    pendingRefunds: (candidateOverride ?? refundState.candidates).filter((c) =>
+      selectedIds.has(c.refund.txId),
+    ),
+    fullRefundCount: rows.filter((row) => row.refundStatus === 'full').length,
+    partialRefundCount: rows.filter((row) => row.refundStatus === 'partial').length,
     flowRows,
     excludedRows,
     excludedCashflowCount: excludedRows.length,
@@ -283,7 +352,12 @@ export function aggregate(ledger: Ledger, filter: DateFilter) {
     excludedOutflow,
     expenseRows,
     incomeRows,
-    ownTransfers: summarizeOwnTransfers(rows.map(row=>row.tx),ledger.settings.ownerName,'',ledger.annotations),
+    ownTransfers: summarizeOwnTransfers(
+      rows.map((row) => row.tx),
+      ledger.settings.ownerName,
+      '',
+      ledger.annotations,
+    ),
     excludedTransferCount: transfers.size ? rows.filter(({ tx }) => transfers.has(tx.txId)).length : 0,
     inflow,
     outflow,
@@ -300,7 +374,9 @@ export function aggregate(ledger: Ledger, filter: DateFilter) {
     expenseCount,
     refundCount,
     averageTicket: expenseCount ? gross.div(expenseCount) : null,
-    get median(){return readMedian()},
+    get median() {
+      return readMedian()
+    },
     dailyAverage: selectedDays ? gross.div(selectedDays) : null,
     confirmedDays,
     selectedDays,

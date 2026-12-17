@@ -15,13 +15,18 @@ import {
   type PreviewRow,
 } from '../../src/domain/import'
 import { latestBalanceTransaction } from '../../src/domain/balances'
-import { balanceChecks, internalTransferIds, refundCandidates, transferCandidates } from '../../src/domain/reconciliation'
+import {
+  balanceChecks,
+  internalTransferIds,
+  refundCandidates,
+  transferCandidates,
+} from '../../src/domain/reconciliation'
 import { demoLedger, emptyLedger } from '../../src/fixtures/demo'
 import type { Account, Annotation, DateFilter, Ledger, Nature, Transaction } from '../../src/domain/types'
 
 function sample(): { ledger: Ledger; filter: DateFilter } {
   const ledger = emptyLedger()
-  ledger.settings.ownerName='林示例'
+  ledger.settings.ownerName = '林示例'
   const accounts: Account[] = ['A', 'B'].map((x) => ({
     accountId: x,
     bankName: `虚构银行${x}`,
@@ -234,7 +239,9 @@ describe('统一统计引擎', () => {
     ledger.transactions[0].balance = parseMoney('1000', 'CNY')
     ledger.transactions[1].balance = parseMoney('960', 'CNY')
     expect(latestBalanceTransaction([ledger.transactions[0], ledger.transactions[1]])?.txId).toBe('tx-1')
-    expect(aggregate(ledger, filter).balances.find((x) => x.account.accountId === 'A')?.value?.minor).toBe('96000')
+    expect(aggregate(ledger, filter).balances.find((x) => x.account.accountId === 'A')?.value?.minor).toBe(
+      '96000',
+    )
     ledger.transactions[1].balance = parseMoney('950', 'CNY')
     expect(latestBalanceTransaction([ledger.transactions[0], ledger.transactions[1]])).toBeNull()
   })
@@ -304,7 +311,7 @@ describe('Excel 合同与去重', () => {
     ledger.transactions.push(t)
     matchImportRows(rows, ledger)
     expect(rows.map((x) => x.status)).toEqual(['suspected', 'suspected'])
-    expect(rows.map(x=>x.decision)).toEqual(['pending','pending'])
+    expect(rows.map((x) => x.decision)).toEqual(['pending', 'pending'])
     t.reference = 'unique-bank-ref'
     t.fingerprint = transactionFingerprint(t)
     const strongRows: PreviewRow[] = [1, 2].map((i) => ({
@@ -375,7 +382,14 @@ describe('关联与余额核对', () => {
     expect(internalTransferIds(ledger).size).toBe(0)
     ledger.annotations[2].nature = 'internal_transfer'
     ledger.annotations[3].nature = 'internal_transfer'
-    ledger.links.push({ linkId: 'old-transfer', type: 'transfer', txIds: ['tx-2', 'tx-3'], status: 'confirmed', revision: 1, createdAt: '2026-01-03' })
+    ledger.links.push({
+      linkId: 'old-transfer',
+      type: 'transfer',
+      txIds: ['tx-2', 'tx-3'],
+      status: 'confirmed',
+      revision: 1,
+      createdAt: '2026-01-03',
+    })
     expect(internalTransferIds(ledger).size).toBe(0)
     ledger.transactions.push({ ...ledger.transactions[3], txId: 'competing' })
     expect(internalTransferIds(ledger).size).toBe(0)
@@ -392,7 +406,7 @@ describe('关联与余额核对', () => {
   it('部分退款和余额差异保持可核对', () => {
     const { ledger } = sample()
     ledger.links = []
-    ledger.transactions[6].summary='快捷退款'
+    ledger.transactions[6].summary = '快捷退款'
     ledger.transactions[6].counterpartyName = ledger.transactions[1].counterpartyName
     expect(refundCandidates(ledger).some((x) => x.refund.txId === 'tx-6')).toBe(true)
     ledger.transactions[0].balance = parseMoney('1000', 'CNY')

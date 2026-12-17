@@ -100,11 +100,20 @@ export function demoLedger(): Ledger {
     ledger.transactions.push(tx)
     const a = classify(tx, ledger.rules, ledger.accounts)
     a.nature = nature
-    a.categoryId = categoryId ? ({
-      'food-1': 'meals', 'food-6': 'drinks', 'food-7': 'snacks',
-      'transport-1': 'transport', 'home-1': 'life', 'home-3': 'life',
-      'education-2': 'other', 'education-4': 'other',
-    } as Record<string, string>)[categoryId] ?? categoryId : null
+    a.categoryId = categoryId
+      ? ((
+          {
+            'food-1': 'meals',
+            'food-6': 'drinks',
+            'food-7': 'snacks',
+            'transport-1': 'transport',
+            'home-1': 'life',
+            'home-3': 'life',
+            'education-2': 'other',
+            'education-4': 'other',
+          } as Record<string, string>
+        )[categoryId] ?? categoryId)
+      : null
     a.classificationStatus = 'manual'
     a.confidenceTier = '人工'
     a.manualLocked = true

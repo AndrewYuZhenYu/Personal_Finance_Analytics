@@ -17,22 +17,34 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ point: [selection: ChartSelection] }>()
 const definition = computed(() => chartRegistry.find((x) => x.id === props.id)!)
-const ranked = computed(()=> ['C14','C15','C29','C30','C31','C32','C49'].includes(props.id))
-const displayTitle = computed(() => props.id === 'C10' ? `${props.analytics.monthly.at(-1)?.key ?? ''} 选中范围累计支出` : props.id === 'C12' ? `${props.analytics.yearly.at(-1)?.key ?? ''} 选中范围累计支出` : definition.value.title)
+const ranked = computed(() => ['C14', 'C15', 'C29', 'C30', 'C31', 'C32', 'C49'].includes(props.id))
+const displayTitle = computed(() =>
+  props.id === 'C10'
+    ? `${props.analytics.monthly.at(-1)?.key ?? ''} 选中范围累计支出`
+    : props.id === 'C12'
+      ? `${props.analytics.yearly.at(-1)?.key ?? ''} 选中范围累计支出`
+      : definition.value.title,
+)
 const visible = ref(false)
-const data = computed(() => visible.value || full.value || showTable.value ? chartDataset(props.id, props.analytics, props.ledger, props.filter) : {option:null,rows:[],reason:'滚动到图表后加载'})
-const seriesColumns = computed(() => [...new Set(data.value.rows.flatMap(row => Object.keys(row.series ?? {})))])
+const data = computed(() =>
+  visible.value || full.value || showTable.value
+    ? chartDataset(props.id, props.analytics, props.ledger, props.filter)
+    : { option: null, rows: [], reason: '滚动到图表后加载' },
+)
+const seriesColumns = computed(() => [
+  ...new Set(data.value.rows.flatMap((row) => Object.keys(row.series ?? {}))),
+])
 const element = ref<HTMLDivElement | null>(null)
 const full = ref(false),
   showTable = ref(false),
   zoomAxis = ref<'x' | 'y' | 'both'>('x')
 const hasAxes = computed(() => Boolean(data.value.option?.xAxis && data.value.option?.yAxis))
-const ready=ref(false)
+const ready = ref(false)
 let instance: echarts.ECharts | null = null
 let observer: ResizeObserver | null = null
 let visibleObserver: IntersectionObserver | null = null
 const renderError = ref('')
-let zoomState:Partial<Record<'x'|'y',{start:number;end:number}>> = {}
+let zoomState: Partial<Record<'x' | 'y', { start: number; end: number }>> = {}
 let instanceTheme: 'light' | 'dark' | null = null
 const darkColors: Record<string, string> = {
   '#4175b5': '#73a4e2',
@@ -111,21 +123,37 @@ function resetZoom() {
   instance?.dispatchAction({ type: 'dataZoom', start: 0, end: 100 })
   render()
 }
-function selectSeries(index:number,name:string){
-  const row=data.value.rows[index];if(!row)return
-  const series=data.value.option?.series
-  const item=(Array.isArray(series)?series:series?[series]:[]).find(item=>item.name===name)
-  emit('point',{chartId:props.id,statKey:row.statKey??row.label,label:row.label,seriesId:String(item?.id??row.key??''),seriesName:name,key:row.key,dataIndex:index,value:row.series?.[name]??undefined})
+function selectSeries(index: number, name: string) {
+  const row = data.value.rows[index]
+  if (!row) return
+  const series = data.value.option?.series
+  const item = (Array.isArray(series) ? series : series ? [series] : []).find((item) => item.name === name)
+  emit('point', {
+    chartId: props.id,
+    statKey: row.statKey ?? row.label,
+    label: row.label,
+    seriesId: String(item?.id ?? row.key ?? ''),
+    seriesName: name,
+    key: row.key,
+    dataIndex: index,
+    value: row.series?.[name] ?? undefined,
+  })
 }
 function captureZoom() {
-  const current=instance?.getOption() as {dataZoom?:{xAxisIndex?:unknown;yAxisIndex?:unknown;start?:number;end?:number}[]}|undefined
-  for(const zoom of current?.dataZoom??[]){const value={start:zoom.start??0,end:zoom.end??100};if(zoom.xAxisIndex!=null)zoomState.x=value;if(zoom.yAxisIndex!=null)zoomState.y=value}
+  const current = instance?.getOption() as
+    { dataZoom?: { xAxisIndex?: unknown; yAxisIndex?: unknown; start?: number; end?: number }[] } | undefined
+  for (const zoom of current?.dataZoom ?? []) {
+    const value = { start: zoom.start ?? 0, end: zoom.end ?? 100 }
+    if (zoom.xAxisIndex != null) zoomState.x = value
+    if (zoom.yAxisIndex != null) zoomState.y = value
+  }
 }
 function render() {
   if (!visible.value && !full.value) return
   if (!element.value || !data.value.option || props.privacy) {
     instance?.dispose()
-    instance = null;ready.value=false
+    instance = null
+    ready.value = false
     instanceTheme = null
     return
   }
@@ -133,7 +161,8 @@ function render() {
   if (instance && instanceTheme !== theme) {
     captureZoom()
     instance.dispose()
-    instance = null;ready.value=false
+    instance = null
+    ready.value = false
   }
   captureZoom()
   if (!instance) {
@@ -142,20 +171,39 @@ function render() {
     instance.on('click', (p) => {
       const datum = p.data as { id?: string } | undefined
       const value = Array.isArray(p.value) ? p.value : null
-      const label = props.id === 'C24' && value ? `${value[1]}-${value[0]}` : String(p.name || (value ? value[0] : ''))
-      const row=data.value.rows.find(row=>row.label===label)??data.value.rows[p.dataIndex]
-      emit('point', { chartId: props.id, statKey:row?.statKey??label, label, seriesName: p.seriesName, seriesId: String((p as unknown as { seriesId?: string }).seriesId ?? ''), dataIndex: p.dataIndex, key: datum?.id ?? row?.key, value: typeof p.value === 'number' ? p.value : value ? Number(value.at(-1)) : undefined })
+      const label =
+        props.id === 'C24' && value ? `${value[1]}-${value[0]}` : String(p.name || (value ? value[0] : ''))
+      const row = data.value.rows.find((row) => row.label === label) ?? data.value.rows[p.dataIndex]
+      emit('point', {
+        chartId: props.id,
+        statKey: row?.statKey ?? label,
+        label,
+        seriesName: p.seriesName,
+        seriesId: String((p as unknown as { seriesId?: string }).seriesId ?? ''),
+        dataIndex: p.dataIndex,
+        key: datum?.id ?? row?.key,
+        value: typeof p.value === 'number' ? p.value : value ? Number(value.at(-1)) : undefined,
+      })
     })
   }
   const option = interactiveOption(data.value.option)
-  if(Array.isArray(option.dataZoom))option.dataZoom=option.dataZoom.map(zoom=>{const z=zoom as {xAxisIndex?:unknown;yAxisIndex?:unknown};return {...zoom,...(z.xAxisIndex!=null?zoomState.x:z.yAxisIndex!=null?zoomState.y:undefined)}})
+  if (Array.isArray(option.dataZoom))
+    option.dataZoom = option.dataZoom.map((zoom) => {
+      const z = zoom as { xAxisIndex?: unknown; yAxisIndex?: unknown }
+      return {
+        ...zoom,
+        ...(z.xAxisIndex != null ? zoomState.x : z.yAxisIndex != null ? zoomState.y : undefined),
+      }
+    })
   try {
     instance.setOption(theme === 'dark' ? darkOption(option) : option, { notMerge: true })
-    renderError.value = '';ready.value=true
+    renderError.value = ''
+    ready.value = true
   } catch {
     renderError.value = '图表绘制失败，可重试或打开数据表查看。'
     instance.dispose()
-    instance = null;ready.value=false
+    instance = null
+    ready.value = false
     instanceTheme = null
     return
   }
@@ -168,20 +216,26 @@ watch(
     deep: true,
   },
 )
-watch(zoomAxis,()=>{zoomState={}})
+watch(zoomAxis, () => {
+  zoomState = {}
+})
 onMounted(() => {
   if (element.value) {
     if (typeof IntersectionObserver !== 'undefined') {
-      visibleObserver = new IntersectionObserver(entries => {
-        visible.value = entries.some(entry => entry.isIntersecting)
-        if (visible.value) render()
-        else if (instance && !full.value) {
-          captureZoom()
-          instance.dispose()
-          instance = null;ready.value=false
-          instanceTheme = null
-        }
-      }, { rootMargin: '200px' })
+      visibleObserver = new IntersectionObserver(
+        (entries) => {
+          visible.value = entries.some((entry) => entry.isIntersecting)
+          if (visible.value) render()
+          else if (instance && !full.value) {
+            captureZoom()
+            instance.dispose()
+            instance = null
+            ready.value = false
+            instanceTheme = null
+          }
+        },
+        { rootMargin: '200px' },
+      )
       visibleObserver.observe(element.value)
     } else {
       visible.value = true
@@ -215,7 +269,15 @@ function exportCsv() {
   const quote = (s: string) => `"${safeCell(s).replace(/"/g, '""')}"`
   const lines = [
     ['标签', ...(seriesColumns.value.length ? seriesColumns.value : ['数值']), '说明'].map(quote).join(','),
-    ...data.value.rows.map(row => [quote(row.label), ...(seriesColumns.value.length ? seriesColumns.value.map(key => row.series?.[key] ?? '') : [row.value]), quote(row.extra ?? '')].join(',')),
+    ...data.value.rows.map((row) =>
+      [
+        quote(row.label),
+        ...(seriesColumns.value.length
+          ? seriesColumns.value.map((key) => row.series?.[key] ?? '')
+          : [row.value]),
+        quote(row.extra ?? ''),
+      ].join(','),
+    ),
   ]
   downloadBlob(
     new Blob(['\uFEFF', lines.join('\n')], { type: 'text/csv;charset=utf-8' }),
@@ -225,7 +287,13 @@ function exportCsv() {
 </script>
 
 <template>
-  <article tabindex="-1" @keydown.esc="full = false" class="chart-card" :class="{ 'chart-fullscreen': full, compact }" :aria-label="definition.title">
+  <article
+    tabindex="-1"
+    @keydown.esc="full = false"
+    class="chart-card"
+    :class="{ 'chart-fullscreen': full, compact }"
+    :aria-label="definition.title"
+  >
     <header class="chart-head">
       <div>
         <div class="chart-eyebrow">{{ definition.shape }} · {{ filter.currency }}</div>
@@ -276,12 +344,14 @@ function exportCsv() {
       role="img"
       :aria-label="`${definition.title}，${definition.description}`"
     ></div>
-    <div v-if="showTable && !privacy" class="chart-table-wrap"><p v-if="ranked">表格展示当前数据集全部项目；图形展示标题所示前N项。</p>
+    <div v-if="showTable && !privacy" class="chart-table-wrap">
+      <p v-if="ranked">表格展示当前数据集全部项目；图形展示标题所示前N项。</p>
       <table>
         <thead>
           <tr>
             <th>项目</th>
-            <th v-if="!seriesColumns.length">数值</th><th v-for="name in seriesColumns" :key="name">{{ name }}</th>
+            <th v-if="!seriesColumns.length">数值</th>
+            <th v-for="name in seriesColumns" :key="name">{{ name }}</th>
             <th>说明</th>
           </tr>
         </thead>
@@ -289,11 +359,26 @@ function exportCsv() {
           <tr
             v-for="(row, index) in data.rows"
             :key="`${row.label}-${index}`"
-            @click="emit('point', { chartId: id, statKey:row.statKey,label: row.label, dataIndex: index, key: row.key, seriesId: row.key, value: row.value })"
+            @click="
+              emit('point', {
+                chartId: id,
+                statKey: row.statKey,
+                label: row.label,
+                dataIndex: index,
+                key: row.key,
+                seriesId: row.key,
+                value: row.value,
+              })
+            "
           >
             <td>{{ row.label }}</td>
-            <td v-if="!seriesColumns.length">{{ row.value.toLocaleString('zh-CN', { maximumFractionDigits: 2 }) }}</td>
-            <td v-for="name in seriesColumns" :key="name" @click.stop="selectSeries(index,name)">{{ row.series?.[name] ?? '—' }}</td><td>{{ row.extra }}</td>
+            <td v-if="!seriesColumns.length">
+              {{ row.value.toLocaleString('zh-CN', { maximumFractionDigits: 2 }) }}
+            </td>
+            <td v-for="name in seriesColumns" :key="name" @click.stop="selectSeries(index, name)">
+              {{ row.series?.[name] ?? '—' }}
+            </td>
+            <td>{{ row.extra }}</td>
           </tr>
         </tbody>
       </table>
