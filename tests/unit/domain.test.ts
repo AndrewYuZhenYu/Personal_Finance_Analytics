@@ -21,6 +21,7 @@ import type { Account, Annotation, DateFilter, Ledger, Nature, Transaction } fro
 
 function sample(): { ledger: Ledger; filter: DateFilter } {
   const ledger = emptyLedger()
+  ledger.settings.ownerName='林示例'
   const accounts: Account[] = ['A', 'B'].map((x) => ({
     accountId: x,
     bankName: `虚构银行${x}`,
@@ -86,8 +87,8 @@ function sample(): { ledger: Ledger; filter: DateFilter } {
   add('2026-01-01', 'A', '-40', 'expense', 'meals')
   add('2026-01-02', 'A', '-200', 'internal_transfer', null)
   add('2026-01-02', 'B', '200', 'internal_transfer', null)
-  ledger.transactions[2].counterpartyName = '余震宇'
-  ledger.transactions[3].counterpartyName = '余震宇'
+  ledger.transactions[2].counterpartyName = '林示例'
+  ledger.transactions[3].counterpartyName = '林示例'
   add('2026-01-02', 'B', '-30', 'expense', 'transport')
   add('2026-01-03', 'A', '-50', 'expense', 'meals')
   add('2026-01-03', 'A', '10', 'refund', 'meals')
@@ -147,30 +148,30 @@ describe('统一统计引擎', () => {
     const { ledger, filter } = sample()
     const a = aggregate(ledger, filter)
     expect(a.rows).toHaveLength(10)
-    expect(a.inflow.toFixed(2)).toBe('1010.00')
-    expect(a.outflow.toFixed(2)).toBe('235.00')
+    expect(a.inflow.toFixed(2)).toBe('1000.00')
+    expect(a.outflow.toFixed(2)).toBe('225.00')
     expect(a.netFlow.toFixed(2)).toBe('775.00')
-    expect(a.income.toFixed(2)).toBe('1010.00')
-    expect(a.gross.toFixed(2)).toBe('235.00')
+    expect(a.income.toFixed(2)).toBe('1000.00')
+    expect(a.gross.toFixed(2)).toBe('225.00')
     expect(a.refund.toFixed(2)).toBe('10.00')
-    expect(a.netExpense.toFixed(2)).toBe('235.00')
+    expect(a.netExpense.toFixed(2)).toBe('225.00')
     expect(a.surplus.toFixed(2)).toBe('775.00')
-    expect(a.savingsRate?.mul(100).toFixed(0)).toBe('77')
+    expect(a.savingsRate?.mul(100).toFixed(0)).toBe('78')
     expect(a.expenseCount).toBe(6)
     expect(a.excludedTransferCount).toBe(2)
-    expect(a.unknownOutflow.toFixed(2)).toBe('15.00')
-    expect(a.categories.get('meals')?.amount.toFixed(2)).toBe('90.00')
+    expect(a.unknownOutflow.toFixed(2)).toBe('115.00')
+    expect(a.categories.get('meals')?.amount.toFixed(2)).toBe('80.00')
     expect(a.categories.get('transport')?.amount.toFixed(2)).toBe('30.00')
     expect(a.categories.get('uncategorized')?.amount.toFixed(2)).toBe('115.00')
     expect(a.confirmedDays).toBe(5)
-    expect(a.dailyAverage?.toFixed(2)).toBe('47.00')
-    expect(a.median?.toFixed(2)).toBe('35.00')
+    expect(a.dailyAverage?.toFixed(2)).toBe('45.00')
+    expect(a.median?.toFixed(2)).toBe('30.00')
   })
   it('币种隔离、无收入比率为 N/A、未覆盖日为空', () => {
     const { ledger, filter } = sample()
     const usd = { ...ledger.transactions[0], txId: 'usd', currency: 'USD', amount: parseMoney('50', 'USD') }
     ledger.transactions.push(usd)
-    expect(aggregate(ledger, filter).inflow.toFixed(2)).toBe('1010.00')
+    expect(aggregate(ledger, filter).inflow.toFixed(2)).toBe('1000.00')
     filter.from = '2026-01-04'
     filter.to = '2026-01-06'
     const a = aggregate(ledger, filter)
@@ -181,7 +182,7 @@ describe('统一统计引擎', () => {
     const { ledger, filter } = sample()
     const a = aggregate(ledger, filter)
     const c13 = chartDataset('C13', a, ledger, filter)
-    expect(c13.rows.reduce((s, x) => s + x.value, 0)).toBe(235)
+    expect(c13.rows.reduce((s, x) => s + x.value, 0)).toBe(225)
     const c26 = chartDataset('C26', a, ledger, filter)
     expect(c26.rows.reduce((s, x) => s + x.value, 0)).toBe(6)
     const c06 = chartDataset('C06', a, ledger, filter)
@@ -298,10 +299,12 @@ describe('Excel 合同与去重', () => {
       decision: 'keep',
     }))
     matchImportRows(rows, ledger)
-    expect(rows.map((x) => x.status)).toEqual(['new', 'new'])
+    expect(rows.map((x) => x.status)).toEqual(['new', 'suspected'])
+    expect(rows[1].decision).toBe('pending')
     ledger.transactions.push(t)
     matchImportRows(rows, ledger)
-    expect(rows.map((x) => x.status)).toEqual(['duplicate', 'new'])
+    expect(rows.map((x) => x.status)).toEqual(['suspected', 'suspected'])
+    expect(rows.map(x=>x.decision)).toEqual(['pending','pending'])
     t.reference = 'unique-bank-ref'
     t.fingerprint = transactionFingerprint(t)
     const strongRows: PreviewRow[] = [1, 2].map((i) => ({
@@ -312,7 +315,8 @@ describe('Excel 合同与去重', () => {
       decision: 'keep',
     }))
     matchImportRows(strongRows, { ...ledger, transactions: [] })
-    expect(strongRows.map((x) => x.status)).toEqual(['new', 'duplicate'])
+    expect(strongRows.map((x) => x.status)).toEqual(['new', 'suspected'])
+    expect(strongRows[1].decision).toBe('pending')
   })
 })
 describe('备份', () => {
@@ -320,7 +324,7 @@ describe('备份', () => {
     const { ledger, filter } = sample()
     const input = JSON.parse(await backupBlob(ledger).text())
     const restored = validateBackup(input)
-    expect(aggregate(restored, filter).netExpense.toFixed(2)).toBe('235.00')
+    expect(aggregate(restored, filter).netExpense.toFixed(2)).toBe('225.00')
     input.transactions[0].accountId = 'missing'
     expect(() => validateBackup(input)).toThrow('引用')
     input.transactions[0].accountId = 'A'
@@ -352,13 +356,13 @@ describe('关联与余额核对', () => {
     const { ledger, filter } = sample()
     ledger.annotations[2].nature = 'unknown'
     ledger.annotations[3].nature = 'unknown'
-    ledger.transactions[2].counterpartyName = '收款人：余震宇 (尾号1234)'
+    ledger.transactions[2].counterpartyName = '收款人：林示例 (尾号1234)'
     ledger.transactions[3].counterpartyName = '余朝门'
     expect([...internalTransferIds(ledger)]).toEqual(['tx-2'])
-    expect(aggregate(ledger, filter).inflow.toFixed(2)).toBe('1210.00')
+    expect(aggregate(ledger, filter).inflow.toFixed(2)).toBe('1200.00')
     ledger.transactions.push({ ...ledger.transactions[3], txId: 'competing' })
     expect([...internalTransferIds(ledger)]).toEqual(['tx-2'])
-    ledger.transactions[2].counterpartyName = '余震宇商店'
+    ledger.transactions[2].counterpartyName = '林示例商店'
     expect(internalTransferIds(ledger).size).toBe(0)
   })
   it('相同金额和自有账户线索只产生候选，不自动剔除收入', () => {
@@ -388,6 +392,7 @@ describe('关联与余额核对', () => {
   it('部分退款和余额差异保持可核对', () => {
     const { ledger } = sample()
     ledger.links = []
+    ledger.transactions[6].summary='快捷退款'
     ledger.transactions[6].counterpartyName = ledger.transactions[1].counterpartyName
     expect(refundCandidates(ledger).some((x) => x.refund.txId === 'tx-6')).toBe(true)
     ledger.transactions[0].balance = parseMoney('1000', 'CNY')

@@ -37,6 +37,7 @@ try {
       const inputs = event.data.inputs as { id: number; file: File; password?: string; cached?: Awaited<ReturnType<typeof convertBankPdfs>> }[]
       const report = newReport(), files: unknown[][] = [], cachedResults: { id: number; result: Awaited<ReturnType<typeof convertBankPdfs>> }[] = []
       const hashes = new Map<string, string>()
+      const sources: {id:number;sourceHash:string;name:string;records:unknown[];requiresReview:boolean}[]=[]
       for (const [index, input] of inputs.entries()) {
         const bytes = await input.file.arrayBuffer()
         const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), b => b.toString(16).padStart(2,'0')).join('')
@@ -44,12 +45,21 @@ try {
         const converted = input.cached ?? await convertBankPdfs([{ file: input.file, password: input.password }], { xlsx: false, onProgress: progress => scope.postMessage({ type:'progress', progress:{ ...progress, index } }) })
         if (input.cached) scope.postMessage({ type:'progress', progress:{ index, name:input.file.name, stage:converted.report.files[0]?.status ?? 'ok', page:0,pages:0 } })
         if (converted.report.files.every(file => ['ok','review'].includes(file.status))) { cachedResults.push({ id:input.id, result:converted }); hashes.set(digest,input.file.name) }
-        files.push(converted.rows)
+        const occurrences=new Map<string,number>()
+        const records=converted.rows.map((row,index)=>{
+          const value=row as {sources?:string[];raw?:string}
+          const locator=JSON.stringify([(value.sources??[]).filter(source=>source.includes(input.file.name)).map(source=>source.replace(input.file.name,'')),value.raw??''])
+          const occurrence=(occurrences.get(locator)??0)+1;occurrences.set(locator,occurrence)
+          const cells=rowValues(row),values=Object.fromEntries(HEADERS.map((header,i)=>[header,cells[i]]))
+          return {sourceId:JSON.stringify([locator,occurrence]),sourceRow:index+2,values,original:values}
+        })
+        if(records.length)sources.push({id:input.id,sourceHash:digest,name:input.file.name,records,requiresReview:converted.requiresReview})
+        files.push(structuredClone(converted.rows))
         report.files.push(...converted.report.files); report.issues.push(...converted.report.issues)
       }
       const result = finish(files,report,inputs.length)
       const xlsx = result.rows.length ? makeXlsx(result.rows) : null
-      scope.postMessage({ type:'result', result:{ ...result, xlsx, cachedResults } })
+      scope.postMessage({ type:'result', result:{ report:result.report,requiresReview:result.requiresReview,xlsx,cachedResults,sources } })
     } catch { scope.postMessage({ type:'error', error:'转换或结果组装失败，请重试；已完成结果保留' }) }
     finally { converting = false }
   }

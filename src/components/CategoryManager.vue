@@ -54,7 +54,7 @@ async function merge(id: string) {
       ><label
         >适用性质<select v-model="kind" @change="parent = ''">
           <option value="expense">消费</option>
-          <option value="income">收入</option>
+          <option value="income">收入（兼容历史来源标签，不改变收入金额）</option>
         </select></label
       ><label
         >上级类别<select v-model="parent">
@@ -65,7 +65,7 @@ async function merge(id: string) {
       ><button class="primary" type="button" :disabled="saving.add" @click="add">新增类别</button>
     </div>
     <div class="category-list">
-      <div v-for="c in store.ledger.categories" :key="c.categoryId" :class="{ child: c.parentId }">
+      <div v-for="c in [...store.ledger.categories].sort((a,b)=>a.order-b.order || a.name.localeCompare(b.name))" :key="c.categoryId" :class="{ child: c.parentId }">
         <span class="category-dot" :style="{ background: c.color }"></span
         ><input
           :value="c.name"

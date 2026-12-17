@@ -99,6 +99,10 @@ export type Rule = {
   createdAt: string
   updatedAt: string
 }
+export type RefundAllocation = {
+  refundTxId:string; purchaseTxId:string; allocatedMinor:string; currency:string; evidence:string; algorithmVersion:string
+  status:'confirmed'|'revoked'|'rejected'; revision:number; mode:'manual'|'high-confidence'; confirmedAt:string; purchaseFact?:string; refundFact?:string
+}
 export type Link = {
   linkId: string
   type: 'transfer' | 'refund' | 'repayment'
@@ -112,7 +116,7 @@ export type Batch = {
   planHash?: string
   batchId: string
   fileHash: string
-  status: 'complete' | 'partial' | 'failed'
+  status: 'complete' | 'partial' | 'failed' | 'revoking'
   count: number
   duplicateCount: number
   suspectedCount: number
@@ -147,6 +151,7 @@ export type Settings = {
   syncConfirmed: boolean
 }
 export type Ledger = {
+  refundAllocations?: RefundAllocation[]
   schemaVersion: number
   accounts: Account[]
   transactions: Transaction[]

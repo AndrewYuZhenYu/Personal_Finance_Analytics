@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import Decimal from 'decimal.js'
 import { cloudTransactionError } from '../domain/cloudContract'
-import { STANDARD_HEADERS, importContext, bindPreviewAccount, attachAccountDigests, buildImportPreview, importBatchId, type StandardRecord, type ImportPreview } from '../domain/import'
+import { STANDARD_HEADERS, importContext, bindPreviewAccount, attachAccountDigests, buildImportPreview, type ImportResult, type StandardRecord, type ImportPreview } from '../domain/import'
 import { moneyDecimal, formatAmount } from '../domain/money'
 import { useLedgerStore } from '../stores/ledger'
 
@@ -26,7 +26,7 @@ const autoCommit = ref(false)
 let worker: Worker | null = null,
   timer: ReturnType<typeof setTimeout> | null = null
 let requestId = 0
-let settleGenerated: ((result: string) => void) | null = null
+let settleGenerated: ((result: ImportResult) => void) | null = null
 const committing = ref(false), previewPage = ref(1), previewStatus = ref('')
 const bindingTargets = ref<Record<string, string>>({})
 const visibleRows = computed(() => (preview.value?.rows ?? []).filter(row => !previewStatus.value || row.status === previewStatus.value))
@@ -38,13 +38,15 @@ function validateCloudRows(prepared: ImportPreview) {
   return prepared
 }
 function bindAccount(id: string) {
-  try { if (preview.value) bindPreviewAccount(preview.value, id, bindingTargets.value[id], store.ledger) }
+  if(committing.value||loading.value)return
+  try { if (preview.value) {if(bindingTargets.value[id])bindPreviewAccount(preview.value, id, bindingTargets.value[id], store.ledger);else{const account=preview.value.accounts.find(a=>a.accountId===id);if(account)preview.value.headerWarnings=preview.value.headerWarnings.filter(warning=>!warning.includes(account.displayName))}}  }
   catch (error) { message.value = error instanceof Error ? error.message : '账户绑定失败' }
 }
 function decideSuspected(decision: 'keep' | 'skip') {
+  if(committing.value)return
   for (const row of preview.value?.rows ?? []) if (row.status === 'suspected') row.decision = decision
 }
-function settle(result: string) { settleGenerated?.(result); settleGenerated = null }
+function settle(result: ImportResult|string, status:ImportResult['status']='failed') { const resolve=settleGenerated;settleGenerated=null;resolve?.(typeof result==='string'?{status,added:0,duplicate:0,skipped:0,error:0,message:result}:result) }
 const fileReports = ref<Record<string,{name:string;state:string;added:number;duplicates:number;errors:number;skipped:number;message:string}>>({})
 function reportFile(state:string, added = 0, duplicates = counts.value.duplicate) {
   const file = files.value[index.value]
@@ -60,6 +62,7 @@ const counts = computed(() => ({
 const unresolved = computed(
   () => preview.value?.rows.some((r) => r.status === 'suspected' && r.decision === 'pending') ?? false,
 )
+const summaryScope=ref<'source'|'selected'>('selected')
 const summary = computed(() => {
   const map = new Map<
     string,
@@ -67,7 +70,7 @@ const summary = computed(() => {
   >()
   for (const row of preview.value?.rows ?? []) {
     const tx = row.tx
-    if (!tx) continue
+    if (!tx || (summaryScope.value==='selected' && (row.decision!=='keep'||row.status==='duplicate'||row.status==='error'))) continue
     const key = `${row.account?.displayName ?? tx.accountId} · ${tx.currency}`
     const current = map.get(key) ?? {
       count: 0,
@@ -108,18 +111,19 @@ function stopWorker() {
   loading.value = false
 }
 function cancelParsing() {
-  requestId++; preview.value = null; autoCommit.value = false; settle('解析已取消'); stopWorker()
+  requestId++; preview.value = null; autoCommit.value = false; settle('解析已取消','cancelled'); stopWorker()
   message.value = '已取消解析'
 }
 function resetWizard() {
   if (committing.value) return
-  requestId++; stopWorker(); settle('任务已清空')
+  requestId++; stopWorker(); settle('任务已清空','cancelled')
   files.value = []; index.value = 0; step.value = 0; preview.value = null
-  mapping.value = {}; rawHeaders.value = []; fileHash.value = ''; skipErrors.value = false
+  mapping.value = {}; rawHeaders.value = []; fileHash.value = ''; skipErrors.value = false;previewPage.value=1;previewStatus.value='';bindingTargets.value={}
   generated.value = false; autoCommit.value = false; message.value = ''; progress.value = ''; progressPercent.value = 0; fileReports.value = {}
 }
 onBeforeUnmount(() => { stopWorker(); settle('导入界面已关闭，请核对账本后重试') })
 watch(() => [store.mode, store.cloudUid], () => { if (!committing.value) resetWizard() })
+function cancelTask(){if(committing.value){message.value='云端可能已提交，不能声称取消；请等待实际结果';return}cancelParsing();step.value=0;generated.value=false;files.value=[]}
 function startTimeout() {
   if (timer) clearTimeout(timer)
   const limit = generated.value ? 180000 : 30000
@@ -196,6 +200,7 @@ function ensureWorker() {
 }
 function readCurrent() {
   if (committing.value) return
+  previewPage.value=1;previewStatus.value='';bindingTargets.value={}
   const file = files.value[index.value]
   if (!file) return
   stopWorker()
@@ -203,7 +208,7 @@ function readCurrent() {
   message.value = ''
   progress.value = '读取文件'
   progressPercent.value = 0
-  mapping.value = {}
+  mapping.value = {};previewPage.value=1;previewStatus.value='';bindingTargets.value={}
   preview.value = null
   requestId++
   try {
@@ -211,32 +216,33 @@ function readCurrent() {
     startTimeout()
   } catch (error) { stopWorker(); message.value = error instanceof Error ? error.message : '无法启动读取线程'; settle(message.value) }
 }
-async function importGeneratedFile(file: File, automatic: boolean): Promise<string> {
-  if (loading.value || committing.value || (files.value.length > 0 && step.value < 3)) return '已有待处理文件，请先完成或清空当前任务'
+async function importGeneratedFile(file: File, automatic: boolean): Promise<ImportResult> {
+  if (loading.value || committing.value || (files.value.length > 0 && step.value < 3)) return {status:'busy',added:0,duplicate:0,skipped:0,error:0,message:'已有待处理文件，请先完成或取消当前任务'}
   files.value = [file]; index.value = 0; step.value = 0; preview.value = null
   generated.value = true; autoCommit.value = automatic; skipErrors.value = false
   return new Promise(resolve => { settleGenerated = resolve; readCurrent() })
 }
-async function importStructuredRows(records: StandardRecord[], sourceHash: string): Promise<string> {
-  if (loading.value || committing.value || (files.value.length && step.value < 3)) return '已有待处理文件，请先完成或清空当前任务'
+async function importStructuredRows(records: StandardRecord[], sourceHash: string, sourceName='PDF结构化流水'): Promise<ImportResult> {
+  if (loading.value || committing.value || ((files.value.length || preview.value || settleGenerated) && step.value < 3)) return {status:'busy',added:0,duplicate:0,skipped:0,error:0,message:'已有待处理文件，请先完成或取消当前任务'}
   resetWizard()
   generated.value = true
   fileHash.value = sourceHash
   loading.value = true
+  const taskId=++requestId
   const targetLedger = store.ledger, targetSession = store.sessionVersion
   try {
     const prepared = await attachAccountDigests(buildImportPreview(records, sourceHash, targetLedger),targetLedger)
-    if (targetSession !== store.sessionVersion || store.ledger !== targetLedger) return '账本已切换，请重新预检'
+    if (taskId!==requestId || targetSession !== store.sessionVersion || store.ledger !== targetLedger) return {status:'cancelled',added:0,duplicate:0,skipped:0,error:0,message:'账本已切换，请重新预检'}
     preview.value = validateCloudRows(prepared)
-  } finally { loading.value = false }
-  preview.value.fileName = 'PDF结构化流水'
+  } catch(error){return {status:'failed',added:0,duplicate:0,skipped:0,error:1,message:error instanceof Error?error.message:'预检失败'}} finally { if(taskId===requestId)loading.value = false }
+  preview.value.fileName = sourceName
   step.value = 2
   const ready = preview.value.rows.every(row => row.status === 'new' || row.status === 'duplicate') && !preview.value.headerWarnings.length
   return new Promise(resolve => { settleGenerated = resolve; if (ready) void commit(); else message.value = `PDF预检需要确认：${preview.value?.headerWarnings.join('；') || `错误${counts.value.error}行、疑似${counts.value.suspected}行`}` })
 }
 defineExpose({ importGeneratedFile, importStructuredRows })
 function refreshPreview() {
-  if (!worker) return
+  if (!worker || committing.value) return
   loading.value = true
   preview.value = null
   progress.value = '重新解析映射'; progressPercent.value = 0; requestId++
@@ -247,6 +253,8 @@ function refreshPreview() {
 
 }
 function gotoNext() {
+  if(committing.value)return
+  if(generated.value){cancelTask();return}
   if (step.value < 3) reportFile(message.value ? '失败后跳过' : '跳过')
   stopWorker()
   if (index.value + 1 < files.value.length) {
@@ -261,6 +269,7 @@ function gotoNext() {
 }
 async function commit() {
   if (!preview.value || loading.value || committing.value) return
+  if(preview.value.headerWarnings.some(warning=>warning.includes('账户'))){message.value='请先明确处理账户映射：绑定已有账户或明确保留新账户';return}
   if (unresolved.value) {
     message.value = '请先决定每条疑似记录：保留或跳过'
     return
@@ -276,16 +285,16 @@ async function commit() {
   try {
     if (!preview.value.rows.some(row => row.tx) && counts.value.error) throw new Error('所有记录均无法解析，请修正文件或跳过当前文件')
     const kept = preview.value.rows.some(row => row.tx && (row.decision === 'keep' || row.status === 'duplicate'))
-    const count = kept ? await store.commitImport(preview.value, (completed, total) => {
+    const frozen=JSON.parse(JSON.stringify(preview.value)) as ImportPreview
+    const count = kept ? await store.commitImport(frozen, (completed, total) => {
       progress.value = `云端入库 ${completed}/${total}`
     }) : 0
-    const batchId = await importBatchId(preview.value)
-    const batch = store.ledger.batches.find(batch=>batch.batchId === batchId) ?? store.ledger.batches.find(batch=>batch.fileHash === preview.value!.fileHash && batch.status === 'complete')
-    const duplicates = batch?.duplicateCount ?? counts.value.duplicate
+    const actual=kept?store.lastImportResult:null
+    const duplicates=actual?.duplicate??counts.value.duplicate
     message.value = `成功导入 ${count} 笔；重复 ${duplicates} 笔；错误 ${counts.value.error} 行；跳过 ${preview.value.rows.filter(row=>row.decision === 'skip' && row.status !== 'duplicate').length} 行。`
     reportFile(count ? '成功' : '重复/无新增',count,duplicates)
     step.value = 3
-    settle(message.value)
+    settle(actual??{status:'success',added:count,duplicate:duplicates,skipped:preview.value.rows.filter(row=>row.decision==='skip'&&row.status!=='duplicate').length,error:counts.value.error,message:message.value})
     if (index.value + 1 < files.value.length) queueMicrotask(gotoNext)
   } catch (e) {
     message.value = e instanceof Error ? e.message : '导入失败'
@@ -336,13 +345,14 @@ async function commit() {
         </button>
       </div>
 <button v-if="!props.showUpload && step === 0 && files.length" type="button" :disabled="loading" @click="readCurrent">继续已有Excel队列预检</button>
-      <div v-if="step === 1 && preview">
-        <div v-for="account in preview.accounts" :key="account.accountId" class="setting-row"><span>新账户：{{ account.bankName }} · {{ account.displayName }}</span><select v-model="bindingTargets[account.accountId]"><option value="">保留为新账户</option><option v-for="existing in store.ledger.accounts.filter(a => a.bankName === account.bankName)" :key="existing.accountId" :value="existing.accountId">{{ existing.displayName }}</option></select><button type="button" :disabled="!bindingTargets[account.accountId]" @click="bindAccount(account.accountId)">确认绑定已有账户</button></div>
+      <fieldset :disabled="committing || loading" class="import-lock">
+      <div v-if="(step === 1 || (generated && step===2)) && preview">
+        <div v-for="account in preview.accounts" :key="account.accountId" class="setting-row"><span>新账户：{{ account.bankName }} · {{ account.displayName }}</span><select v-model="bindingTargets[account.accountId]"><option value="">保留为新账户</option><option v-for="existing in store.ledger.accounts.filter(a => a.bankName === account.bankName)" :key="existing.accountId" :value="existing.accountId">{{ existing.displayName }}</option></select><button type="button" @click="bindAccount(account.accountId)">{{ bindingTargets[account.accountId] ? '确认绑定已有账户' : '明确保留新账户' }}</button></div>
         <div class="import-file">
           {{ index + 1 }} / {{ files.length }} ·
           {{ store.ledger.settings.privacy ? '••••.xlsx' : preview.fileName }}
         </div>
-        <div class="form-grid">
+        <div v-if="!generated" class="form-grid">
           <label
             >工作表<select v-model="sheet" @change="refreshPreview">
               <option v-for="name in preview.sheetNames" :key="name">{{ name }}</option>
@@ -351,7 +361,7 @@ async function commit() {
         </div>
         <div v-if="preview.headerWarnings.length" class="notice warning">
           <p v-for="warning in preview.headerWarnings" :key="warning">{{ warning }}</p>
-          <details>
+          <details v-if="!generated">
             <summary>手工映射表头</summary>
             <div class="mapping-grid">
               <label v-for="field in STANDARD_HEADERS" :key="field"
@@ -366,7 +376,7 @@ async function commit() {
             </div>
           </details>
         </div>
-        <div class="account-summary">
+        <label>金额预览口径<select v-model="summaryScope"><option value="selected">选中新入库（疑似保留仍待提交去重）</option><option value="source">源文件全部可解析行（含重复/跳过）</option></select></label><p>新增 {{ counts.new }} · 重复 {{ counts.duplicate }} · 疑似 {{ counts.suspected }} · 错误 {{ counts.error }}；最终以入库结果为准。</p><div class="account-summary">
           <div v-for="item in summary" :key="item.key" class="summary-item">
             <strong>{{ item.key }}</strong><span>{{ item.count }} 笔 · {{ item.min }} → {{ item.max }}</span
             ><span
@@ -376,7 +386,7 @@ async function commit() {
           </div>
         </div>
         <div class="button-row">
-          <button class="ghost" type="button" @click="step = 0">返回</button
+          <button class="ghost" type="button" @click="generated ? cancelTask() : step = 0">{{ generated ? '取消本次PDF预检' : '返回' }}</button
           ><button
             class="primary"
             type="button"
@@ -471,6 +481,7 @@ async function commit() {
         </div>
         <p v-if="loading && store.mode === 'cloud'" class="muted" role="status">{{ progress }}</p>
       </div>
+      </fieldset>
       <div v-if="step === 3" class="result-card">
         <div class="result-icon">✓</div>
         <h3>当前文件导入完成</h3>
@@ -487,6 +498,7 @@ async function commit() {
       </div>
       <div v-if="!loading && files.length && step < 3" class="button-row"><button type="button" @click="gotoNext">跳过当前文件，继续</button><button type="button" @click="resetWizard">清空队列</button></div>
       <div v-if="Object.keys(fileReports).length" class="file-results"><h3>逐文件处理结果</h3><div v-for="(report,key) in fileReports" :key="key"><strong>{{ store.ledger.settings.privacy ? '••••' : report.name }} · {{ report.state }}</strong><p>新增 {{ report.added }} · 重复 {{ report.duplicates }} · 错误 {{ report.errors }} · 跳过 {{ report.skipped }}</p><p>{{ report.message }}</p></div></div>
+<button v-if="preview && !committing && step < 3" type="button" @click="cancelTask">取消本次预检并释放任务</button>
       <p v-if="message && step !== 3" class="notice warning" role="alert">{{ message }}</p>
     </div>
   </section>

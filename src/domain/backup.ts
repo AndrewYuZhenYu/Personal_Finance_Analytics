@@ -1,3 +1,4 @@
+import {buildRefundIndex,transactionFactSignature} from './refunds'
 import { parseBusinessDate } from './dates'
 import { parseMoney, moneyDecimal, currencyScale } from './money'
 import { SCHEMA_VERSION, type Ledger, type Transaction } from './types'
@@ -20,6 +21,9 @@ export function validateBackup(input: unknown): Ledger {
   ])
     if (!Array.isArray(obj[key])) throw new Error(`备份缺少 ${key}`)
   const ledger = obj as Ledger
+  if(obj.refundAllocations!==undefined&&!Array.isArray(obj.refundAllocations))throw new Error('退款分配必须为数组')
+  ledger.refundAllocations??=[]
+  uniqueRefundAllocations(ledger)
   if (
     !ledger.settings ||
     !['light', 'dark'].includes(ledger.settings.theme) ||
@@ -79,7 +83,7 @@ export function validateBackup(input: unknown): Ledger {
     '关联',
   )
   for (const link of ledger.links)
-    if (link.txIds.some((id) => !txIds.has(id))) throw new Error('关联引用了不存在的交易')
+    if (link.type!=='refund' && link.txIds.some((id) => !txIds.has(id))) throw new Error('关联引用了不存在的交易')
   for (const item of ledger.coverage) {
     if (!ids.has(item.accountId) || currencyScale[item.currency] === undefined)
       throw new Error('覆盖区间账户或币种无效')
@@ -151,6 +155,18 @@ export function planBackupMerge(current: Ledger, source: Ledger): { ledger: Ledg
   // Existing category edits remain authoritative; incompatible kinds/parents conflict.
   for (const category of incoming.categories) { const old = next.categories.find(c=>c.categoryId === category.categoryId); if (!old) next.categories.push(category); else if (old.kind !== category.kind || old.parentId !== category.parentId) conflicts.push(`类别结构冲突：${category.categoryId}`) }
   merge(next.rules,incoming.rules,'ruleId'); merge(next.links,incoming.links,'linkId'); merge(next.batches,incoming.batches,'batchId'); merge(next.coverage,incoming.coverage,'coverageId'); merge(next.corrections,incoming.corrections,'correctionId')
+  next.refundAllocations??=[]
+  for(const allocation of incoming.refundAllocations??[]){
+    const refundId=mapping.get(allocation.refundTxId)??allocation.refundTxId,purchaseId=mapping.get(allocation.purchaseTxId)??allocation.purchaseTxId
+    const remapped={...allocation,refundTxId:refundId,purchaseTxId:purchaseId}
+    const purchase=next.transactions.find(tx=>tx.txId===purchaseId),refund=next.transactions.find(tx=>tx.txId===refundId)
+    if(purchaseId!==allocation.purchaseTxId&&purchase&&allocation.purchaseFact)remapped.purchaseFact=transactionFactSignature(purchase)
+    if(refundId!==allocation.refundTxId&&refund&&allocation.refundFact)remapped.refundFact=transactionFactSignature(refund)
+    const old=next.refundAllocations.find(a=>a.refundTxId===refundId)
+    if(!old)next.refundAllocations.push(remapped)
+    else if(!equivalent(old,remapped))conflicts.push(`退款占用/否决版本冲突：${refundId}`)
+  }
+  conflicts.push(...buildRefundIndex(next).invalid.map(issue=>`退款需核对：${issue.refundTxId}：${issue.message}`))
   return {ledger:next,conflicts}
 }
 export function backupBlob(ledger: Ledger): Blob {
@@ -251,4 +267,12 @@ export async function exportStandardXlsx(
   return new Blob([buffer as ArrayBuffer], {
     type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   })
+}
+
+function uniqueRefundAllocations(ledger:Ledger) {
+  const ids=new Set<string>()
+  for(const a of ledger.refundAllocations??[]) {
+    if(!a||typeof a.refundTxId!=='string'||!a.refundTxId||ids.has(a.refundTxId)||typeof a.purchaseTxId!=='string'||typeof a.allocatedMinor!=='string'||!/^\d+$/.test(a.allocatedMinor)||typeof a.currency!=='string'||typeof a.evidence!=='string'||!a.evidence.trim()||a.evidence.length>300||!['confirmed','revoked','rejected'].includes(a.status)||!['manual','high-confidence'].includes(a.mode)||!Number.isInteger(a.revision)||a.revision<1||typeof a.algorithmVersion!=='string'||typeof a.confirmedAt!=='string'||(a.purchaseFact!==undefined&&typeof a.purchaseFact!=='string')||(a.refundFact!==undefined&&typeof a.refundFact!=='string'))throw new Error('退款分配结构或唯一占用无效')
+    ids.add(a.refundTxId)
+  }
 }

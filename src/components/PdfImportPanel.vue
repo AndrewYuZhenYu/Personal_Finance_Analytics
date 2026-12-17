@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref, watch, nextTick } from 'vue'
-import { sha256, type StandardRecord } from '../domain/import'
+import { onBeforeUnmount, ref, watch, nextTick, markRaw } from 'vue'
+import { type ImportResult, type StandardRecord } from '../domain/import'
 import { useLedgerStore } from '../stores/ledger'
 
 type PdfEntry = {
@@ -19,7 +19,7 @@ type PdfReport = {
   summary: { exported: number; duplicate_files: number; failed_files: number }
   issues?: unknown[]
 }
-type PdfResult = { cachedResults?: { id: number; result: { rows: unknown[]; report: PdfReport; requiresReview: boolean } }[]; standardRows?: StandardRecord[]; rows?: unknown[]; xlsx: Uint8Array | null; report: PdfReport; requiresReview: boolean }
+type PdfResult = { sources?:{id:number;sourceHash:string;name:string;records:StandardRecord[];requiresReview:boolean}[]; cachedResults?: { id: number; result: { rows: unknown[]; report: PdfReport; requiresReview: boolean } }[]; standardRows?: StandardRecord[]; rows?: unknown[]; xlsx: Uint8Array | null; report: PdfReport; requiresReview: boolean }
 type PdfMessage = {
   type: string
   id?: number
@@ -30,11 +30,10 @@ type PdfMessage = {
 }
 
 const emit = defineEmits<{ reset: [] }>()
-const props = defineProps<{ importError?: string; onImport: (records: StandardRecord[], sourceHash: string) => Promise<string> }>()
+const props = defineProps<{ importError?: string; onImport: (records: StandardRecord[], sourceHash: string, sourceName?:string) => Promise<ImportResult> }>()
 const store = useLedgerStore()
 const entries = ref<PdfEntry[]>([])
-const importing = ref(false), importOutcome = ref('')
-const sourceHash = ref('')
+const importing = ref(false), importOutcome = ref<ImportResult|null>(null)
 const busy = ref(false)
 const autoImport = ref(false)
 const reviewConfirmed = ref(false)
@@ -44,7 +43,6 @@ const progressText = ref('')
 const progressPercent = ref(0)
 const tally = ref({ ok: 0, failed: 0, review: 0, duplicate: 0, unknown: 0 })
 let serial = 0, sourceEpoch = 0
-let sourceReady: Promise<string> = Promise.resolve('')
 let probeWorker: Worker | null = null
 let convertWorker: Worker | null = null
 let probeTimer: ReturnType<typeof setTimeout> | null = null
@@ -68,7 +66,7 @@ function resetResult() {
   emit('reset')
   result.value = null
   sourceEpoch++
-  importOutcome.value = ''
+  importOutcome.value = null
   reviewConfirmed.value = false
   tally.value = { ok: 0, failed: 0, review: 0, duplicate: 0, unknown: 0 }
 }
@@ -102,7 +100,7 @@ function ensureProbeWorker(): Worker {
   return worker
 }
 function addFiles(files: FileList | File[]) {
-  if (busy.value) return
+  if (busy.value || importing.value) return
   const incoming = Array.from(files)
   const pdfs = incoming.filter((file) => /\.pdf$/i.test(file.name) || file.type === 'application/pdf')
   if (pdfs.length) resetResult()
@@ -129,14 +127,14 @@ function dropFiles(event: DragEvent) {
   if (event.dataTransfer?.files) addFiles(event.dataTransfer.files)
 }
 function removeFile(id: number) {
-  if (busy.value) return
+  if (busy.value || importing.value) return
   const entry = entries.value.find((item) => item.id === id)
   if (entry) entry.password = ''
   entries.value = entries.value.filter((item) => item.id !== id)
   resetResult()
 }
 function clearFiles() {
-  if (busy.value) return
+  if (busy.value || importing.value) return
   for (const entry of entries.value) entry.password = ''
   entries.value = []
   stopProbeWorker()
@@ -164,7 +162,7 @@ function cancelConversion() {
   message.value = '转换已取消，可重新填写密码后再试。'
 }
 function finishResult(batch: PdfEntry[], outcomes: Map<number, string>, converted: PdfResult) {
-  for (const cache of converted.cachedResults ?? []) { const entry = entries.value.find(entry => entry.id === cache.id); if (entry) entry.cached = cache.result }
+  for (const cache of converted.cachedResults ?? []) { const entry = entries.value.find(entry => entry.id === cache.id); if (entry) entry.cached = markRaw(cache.result) }
   result.value = converted
   const counts = { ok: 0, failed: 0, review: 0, duplicate: 0, unknown: 0 }
   let fileIndex = 0
@@ -208,10 +206,6 @@ function startConversion() {
   stopProbeWorker()
   message.value = ''
   const batch = [...entries.value]
-  sourceHash.value = ''
-  const epoch = sourceEpoch
-  sourceReady = Promise.all(batch.map(async entry => sha256(await entry.file.arrayBuffer()))).then(hashes => sha256(new TextEncoder().encode(JSON.stringify(hashes)).buffer))
-  void sourceReady.then(hash => { if (epoch === sourceEpoch) sourceHash.value = hash }).catch(() => { if (epoch === sourceEpoch) message.value = '源文件校验失败，无法入库' })
   const outcomes = new Map<number, string>()
   let worker: Worker
   try {
@@ -252,7 +246,7 @@ function startConversion() {
   }
   try {
     worker.onmessageerror = () => { stopConversion(); message.value = 'PDF返回数据无法读取，请重试' }
-    worker.postMessage({ type: 'convertCached', id: 1, inputs: batch.map((entry) => ({ id: entry.id, file: entry.file, password: entry.password || undefined, cached: entry.cached ? JSON.parse(JSON.stringify(entry.cached)) : undefined })) })
+    worker.postMessage({ type: 'convertCached', id: 1, inputs: batch.map((entry) => ({ id: entry.id, file: entry.file, password: entry.password || undefined, cached: entry.cached ? entry.cached : undefined })) })
   } catch {
     stopConversion()
     message.value = '无法提交转换任务，请重试。'
@@ -276,20 +270,31 @@ function downloadReport() {
   if (result.value) download(new TextEncoder().encode(JSON.stringify(result.value.report, null, 2)), 'PDF流水检查报告.json', 'application/json')
 }
 async function sendToDatabase() {
-  if (!result.value?.xlsx || store.mode === 'demo' || importing.value || importOutcome.value.startsWith('成功导入')) return
-  if (result.value.requiresReview && !reviewConfirmed.value) { message.value = '请先查看检查报告并确认已提取结果'; return }
-  importing.value = true
-  try {
-    sourceHash.value = await sourceReady
-    if (!sourceHash.value || !result.value?.standardRows) throw new Error('源文件校验或结构化预检尚未就绪，请稍后重试')
-    importOutcome.value = await props.onImport(result.value.standardRows, sourceHash.value)
-    message.value = importOutcome.value
-  } catch (error) { message.value = error instanceof Error ? error.message : '入库未完成，请重试' }
-  finally { importing.value = false }
+  if (!result.value?.sources?.length || store.mode === 'demo' || importing.value || importOutcome.value?.status==='success') return
+  if(result.value.requiresReview&&!reviewConfirmed.value){message.value='请先查看报告并确认导入成功提取的来源';return}
+  const epoch=sourceEpoch,scope=store.sessionVersion,sources=result.value.sources
+  importing.value=true
+  const total:ImportResult={status:'success',added:0,duplicate:0,skipped:0,error:0,message:''}
+  try{
+    for(const source of sources){
+      if(epoch!==sourceEpoch||scope!==store.sessionVersion){total.status='cancelled';total.message='账本或文件任务已变化，剩余来源未提交';break}
+      const entry=entries.value.find(entry=>entry.id===source.id)
+      if(entry?.state==='imported')continue
+      if(entry)entry.detail='结构化预检/等待确认/入库中…'
+      const outcome=await props.onImport(source.records,source.sourceHash,source.name)
+      if(epoch!==sourceEpoch||scope!==store.sessionVersion){total.status='cancelled';break}
+      total.added+=outcome.added;total.duplicate+=outcome.duplicate;total.skipped+=outcome.skipped;total.error+=outcome.error
+      if(entry){entry.detail=outcome.message;if(outcome.status==='success')entry.state='imported'}
+      if(outcome.status!=='success'){total.status=outcome.status;if(outcome.status==='cancelled')break}
+    }
+    total.message=`本次新增${total.added}笔，重复${total.duplicate}笔，跳过${total.skipped}行，错误${total.error}行；${total.status==='success'?'所选成功来源处理完成':'仍有取消/失败来源，可重试未完成文件'}`
+    importOutcome.value=total;message.value=total.message
+  }catch(error){message.value=error instanceof Error?error.message:'来源入库失败';importOutcome.value={...total,status:'failed',message:message.value}}
+  finally{importing.value=false}
 }
 function clearPasswords() { for (const entry of entries.value) entry.password = '' }
 defineExpose({ clearPasswords })
-watch(() => [store.mode, store.cloudUid], () => { stopConversion(); stopProbeWorker(); clearPasswords(); resetResult() })
+watch(() => store.sessionVersion, () => { stopConversion(); stopProbeWorker(); clearPasswords(); resetResult() })
 onBeforeUnmount(() => {
   stopConversion()
   stopProbeWorker()
@@ -344,7 +349,7 @@ onBeforeUnmount(() => {
       <div class="button-row">
         <button class="ghost" type="button" :disabled="!result.xlsx || store.ledger.settings.privacy" @click="downloadXlsx">下载 XLSX</button>
         <button class="ghost" type="button" :disabled="store.ledger.settings.privacy" @click="downloadReport">下载检查报告</button>
-        <button class="primary" type="button" :disabled="importing || importOutcome.startsWith('成功导入') || !result.xlsx || store.mode === 'demo' || (result.requiresReview && !reviewConfirmed)" @click="sendToDatabase()">{{ importing ? '正在预检/等待入库确认…' : importOutcome.startsWith('成功导入') ? '已处理入库' : '导入财务数据库' }}</button>
+        <button class="primary" type="button" :disabled="importing || importOutcome?.status === 'success' || !result.xlsx || store.mode === 'demo' || (result.requiresReview && !reviewConfirmed)" @click="sendToDatabase()">{{ importing ? '正在预检/等待入库确认…' : importOutcome?.status === 'success' ? '已处理入库' : '导入财务数据库' }}</button>
       </div>
     </div>
     <p v-if="message || props.importError" class="notice" :class="{ warning: result?.requiresReview || !!props.importError }" role="status">{{ props.importError || message }}</p>

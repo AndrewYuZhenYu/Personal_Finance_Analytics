@@ -11,6 +11,7 @@ export function emptyLedger(): Ledger {
     accounts: [],
     transactions: [],
     annotations: [],
+    refundAllocations: [],
     categories: defaultCategories(),
     rules: defaultRules(),
     links: [],

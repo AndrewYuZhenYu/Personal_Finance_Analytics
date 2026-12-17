@@ -31,12 +31,14 @@ import ChartCard from './components/ChartCard.vue'
 import ImportWizard from './components/ImportWizard.vue'
 const PdfImportPanel = defineAsyncComponent(() => import('./components/PdfImportPanel.vue'))
 const CloudPanel = defineAsyncComponent(() => import('./components/CloudPanel.vue'))
+const RefundPanel = defineAsyncComponent(()=>import('./components/RefundPanel.vue'))
 const ReconciliationPanel = defineAsyncComponent(() => import('./components/ReconciliationPanel.vue'))
 const CategoryManager = defineAsyncComponent(() => import('./components/CategoryManager.vue'))
 import { chartTransactions, type ChartSelection } from './charts/datasets'
 import { chartRegistry, p0Charts } from './charts/registry'
-import type { StandardRecord } from './domain/import'
+import type { ImportResult, StandardRecord } from './domain/import'
 import { selected } from './domain/analytics'
+import {buildRefundIndex} from './domain/refunds'
 import { backupBlob, downloadBlob, exportCsv, exportStandardXlsx, planBackupMerge, validateBackup } from './domain/backup'
 import { categoryName, merchantKeyFor } from './domain/categories'
 import { addDays, localToday } from './domain/dates'
@@ -52,14 +54,14 @@ import { useLedgerStore } from './stores/ledger'
 const brandMarkUrl = `${import.meta.env.BASE_URL}brand-mark.webp?v=2`
 const store = useLedgerStore()
 const authReady = ref(false)
-const importWizard = ref<{ importStructuredRows: (records: StandardRecord[], sourceHash: string) => Promise<string> } | null>(null)
+const importWizard = ref<{ importStructuredRows: (records: StandardRecord[], sourceHash: string, sourceName?:string) => Promise<ImportResult> } | null>(null)
 const pdfImportError = ref('')
 const importFormat = ref<'pdf'|'xlsx'>('pdf')
 const pdfPanel = ref<{ clearPasswords: () => void } | null>(null)
-async function acceptPdfXlsx(records: StandardRecord[], sourceHash: string): Promise<string> {
-  if (!importWizard.value) return '入库组件尚未就绪，请重试'
+async function acceptPdfXlsx(records: StandardRecord[], sourceHash: string, sourceName?:string): Promise<ImportResult> {
+  if (!importWizard.value) return {status:'busy',added:0,duplicate:0,skipped:0,error:0,message:'入库组件尚未就绪，请重试'}
   pdfImportError.value = ''
-  return importWizard.value.importStructuredRows(records, sourceHash)
+  return importWizard.value.importStructuredRows(records, sourceHash,sourceName)
 }
 const nav = [
   { id: 'overview', name: '财务总览', icon: LayoutDashboard, group: '分析' },
@@ -79,7 +81,7 @@ const page = ref<PageId>('overview'),
   mobileNav = ref(false)
 const chartSearch = ref(''),
   chartGroup = ref('全部'),
-  classifyTab = ref<'pending' | 'rules' | 'categories' | 'links' | 'quality'>('pending')
+  classifyTab = ref<'pending' | 'rules' | 'categories' | 'links' | 'quality' | 'refunds'>('pending')
 const ledgerPage = ref(1),
   ledgerSort = ref<'date-desc' | 'date-asc' | 'amount-desc' | 'amount-asc'>('date-desc')
 const checked = ref<string[]>([]),
@@ -112,8 +114,10 @@ const coverageAccount = ref(''),
 const restoreFile = ref<File | null>(null),
   restorePlan = ref<Ledger | null>(null),
   restoreMode = ref<'merge' | 'replace'>('merge'),
+  restoreIdentity=ref<'current'|'backup'>('current'),
   feedback = ref('')
 const preset = ref('全部')
+const cashflowView=ref<'effective'|'raw'>('effective')
 const today = localToday()
 const title = computed(() => nav.find((x) => x.id === page.value)?.name ?? '')
 const subtitle = computed(
@@ -145,25 +149,18 @@ const filteredRows = computed(() =>
   }),
 )
 const pagedRows = computed(() => filteredRows.value.slice((ledgerPage.value - 1) * 50, ledgerPage.value * 50))
-const pendingRows = computed(() => {
-  const annotations = new Map(store.ledger.annotations.map(a => [a.txId, a]))
-  return store.ledger.transactions.map(tx => ({ tx, annotation: annotations.get(tx.txId) }))
-    .filter(({ tx, annotation }) => needsExpenseCategory(tx, annotation, store.ledger.categories, store.ledger.settings.ownerName))
-})
+const pendingRows = computed(()=>store.analysisRows.filter(row=>row.effectiveSigned.lt(0)&&needsExpenseCategory(row.tx,row.annotation,store.ledger.categories,store.ledger.settings.ownerName)))
 const classificationCurrency = ref('CNY'), pendingPage = ref(1), pendingSearch = ref(''), pendingUnrecognized = ref(false)
 const classificationView = ref('pending')
-const classificationExpenseRows = computed(()=>{
-  const annotations = new Map(store.ledger.annotations.map(a=>[a.txId,a]))
-  return store.ledger.transactions.filter(tx=>{ const facts = deriveTransactionFacts(tx,store.ledger.settings.ownerName,annotations.get(tx.txId)); return tx.currency === classificationCurrency.value && facts.included && facts.direction === 'outflow' }).map(tx=>({tx,annotation:annotations.get(tx.txId)}))
-})
+const classificationExpenseRows = computed(()=>store.analysisRows.filter(row=>row.tx.currency===classificationCurrency.value&&row.effectiveSigned.lt(0)))
 const classifiedRows = computed(()=>classificationExpenseRows.value.filter(row=>effectiveExpenseCategory(row.tx,row.annotation,store.ledger.categories,store.ledger.settings.ownerName) !== 'uncategorized'))
 const ownAssetAdjustments = computed(()=>summarizeOwnTransfers(store.ledger.transactions,store.ledger.settings.ownerName,classificationCurrency.value,store.ledger.annotations))
 const scopedPendingRows = computed(() => pendingRows.value.filter(({ tx }) => tx.currency === classificationCurrency.value))
-const pendingAmount = computed(() => scopedPendingRows.value.reduce((sum, { tx }) => sum.plus(moneyDecimal(tx.amount).abs()), new Decimal(0)))
+const pendingAmount = computed(() => scopedPendingRows.value.reduce((sum,row)=>sum.plus(row.effectiveSigned.abs()), new Decimal(0)))
 const filteredPendingRows = computed(() => (classificationView.value === 'pending' ? scopedPendingRows.value : classifiedRows.value.filter(row=>classificationView.value === 'all' || row.annotation?.classificationStatus === classificationView.value)).filter(({ tx, annotation }) =>
   (!pendingUnrecognized.value || !(annotation?.merchantKey ?? merchantKeyFor(tx, store.ledger.accounts))) &&
   (!pendingSearch.value || [tx.summary, tx.counterpartyName, tx.sourceRemark, annotation?.userNote].some(text => text?.toLowerCase().includes(pendingSearch.value.toLowerCase())))))
-watch([pendingSearch, pendingUnrecognized, classificationCurrency, classificationView], () => { pendingPage.value = 1 })
+watch([pendingSearch, pendingUnrecognized, classificationCurrency, classificationView], () => { pendingPage.value=1;pendingChecked.value=[];expandedMerchant.value='';merchantExcluded.value=[] })
 watch(() => filteredPendingRows.value.length, count => { pendingPage.value = Math.min(pendingPage.value, Math.max(1, Math.ceil(count / 100))) })
 const pendingChecked = ref<string[]>([]), pendingCategory = ref(''), pendingSaving = ref(false)
 const qualityPage = ref(1), qualitySearch = ref('')
@@ -195,13 +192,15 @@ const pendingMerchantGroups = computed(() => {
     const current = groups.get(key) ?? { key, count: 0, amount: new Decimal(0), ids: [] }
     current.count++
     current.ids.push(row.tx.txId)
-    current.amount = current.amount.plus(moneyDecimal(row.tx.amount).abs())
+    current.amount = current.amount.plus(row.effectiveSigned.abs())
     groups.set(key, current)
   }
   const initial = [...groups.values()].sort((a, b) => b.count - a.count || b.amount.comparedTo(a.amount) || a.key.localeCompare(b.key))
   for (const group of initial) if (!merchantOrder.has(group.key)) merchantOrder.set(group.key, merchantOrder.size)
-  return initial.sort((a, b) => merchantOrder.get(a.key)! - merchantOrder.get(b.key)!)
+  const excluded=new Set(merchantExcluded.value)
+  return initial.sort((a, b) => merchantOrder.get(a.key)! - merchantOrder.get(b.key)!).map(group=>({...group,targetCount:group.ids.filter(id=>!excluded.has(id)).length}))
 })
+const expandedMerchantRows=computed(()=>{const ids=new Set(pendingMerchantGroups.value.find(group=>group.key===expandedMerchant.value)?.ids??[]);return pendingRows.value.filter(row=>ids.has(row.tx.txId))})
 const chartGroups = ['全部', ...new Set(chartRegistry.filter((x) => x.priority === 'P0').map((x) => x.group))]
 const visibleCharts = computed(() =>
   p0Charts.filter(
@@ -220,24 +219,29 @@ const drillCoverageRows = computed(()=> {
 })
 const categoryOptions = computed(() => store.ledger.categories.filter(c => !c.archived && c.kind === 'expense')
   .sort((a, b) => a.order - b.order || a.name.localeCompare(b.name)))
-const drawerEligible = computed(()=>drawerFacts.value?.included && drawerFacts.value.direction === 'outflow')
-const rulePreview = computed(() => {
+const drawerEffective = computed(()=>store.analysisRows.find(row=>row.tx.txId===drawerTx.value?.txId))
+const drawerEligible = computed(()=>drawerEffective.value?.effectiveSigned.lt(0)??false)
+const rulePreview=ref(0)
+let rulePreviewTimer:ReturnType<typeof setTimeout>|null=null
+watch([ruleField,ruleValue,ruleCategory,rulePriority,()=>store.ledger.annotations],()=>{if(rulePreviewTimer)clearTimeout(rulePreviewTimer);rulePreviewTimer=setTimeout(()=>{
   try {
-    if (!ruleCategory.value) return 0
+    if (!ruleCategory.value) { rulePreview.value=0;return }
     const rule = prepareUserRule({ enabled:true,priority:rulePriority.value,field:ruleField.value,operator:ruleField.value === 'merchantKey' ? 'exact' : 'includes',value:ruleValue.value,nature:'expense',categoryId:ruleCategory.value },store.ledger.rules,ruleDraftId.value)
-    return planRuleChanges(store.ledger,[...store.ledger.rules.filter(item=>item.ruleId !== rule.ruleId),rule]).length
-  } catch { return 0 }
-})
+    rulePreview.value=planRuleChanges(store.ledger,[...store.ledger.rules.filter(item=>item.ruleId !== rule.ruleId),rule]).length
+  } catch { rulePreview.value=0;return }
+},300)},{immediate:true})
+onBeforeUnmount(()=>{if(rulePreviewTimer)clearTimeout(rulePreviewTimer)})
 const bulkSaving = ref(false), ruleSaving = ref(false), txSaving = ref(false)
 const merchantSaving = ref<Record<string, boolean>>({}), merchantErrors = ref<Record<string, string>>({})
+const categoryCreateTarget=ref('')
 const newCategoryName = ref(''), newCategorySaving = ref(false)
 async function addInlineCategory() {
   if (newCategorySaving.value) return
   newCategorySaving.value = true
   try {
     const id = await store.addCategory(newCategoryName.value, 'expense', null, '#4779b9')
-    const group = pendingMerchantGroups.value.find(group => !merchantSaving.value[group.key] && !merchantCategory.value[group.key])
-    if (group) merchantCategory.value[group.key] = id
+    if(categoryCreateTarget.value && pendingMerchantGroups.value.some(group=>group.key===categoryCreateTarget.value))merchantCategory.value[categoryCreateTarget.value]=id
+    categoryCreateTarget.value='' 
     newCategoryName.value = ''
     feedback.value = '支出类别已新增，可立即选择'
   } catch (error) { feedback.value = error instanceof Error ? error.message : '新增失败' }
@@ -261,6 +265,8 @@ async function retryMerchantRule(key:string) {
   await store.addRule({enabled:true,priority:80,field:'merchantKey',operator:'exact',value:key,nature:'expense',categoryId})
   delete merchantRuleRetries.value[key]
 }
+watch(()=>qualityRows.value.length,count=>{qualityPage.value=Math.min(qualityPage.value,Math.max(1,Math.ceil(count/100)))})
+watch(()=>pendingMerchantGroups.value.find(group=>group.key===expandedMerchant.value)?.count??0,count=>{merchantDetailPage.value=Math.min(merchantDetailPage.value,Math.max(1,Math.ceil(count/50)))})
 const merchantOrder = new Map<string, number>()
 function resultMessage(result: { succeeded: string[]; conflicts: string[]; failed: string[]; errors: string[] }) {
   return `成功 ${result.succeeded.length} 笔，冲突 ${result.conflicts.length} 笔，失败/待核对 ${result.failed.length} 笔${result.errors.length ? '；' + result.errors.join('；') : ''}`
@@ -280,7 +286,7 @@ watch(page, () => {
 })
 watch(() => [store.mode, store.cloudUid], () => {
   checked.value = []; drawerTx.value = null; merchantOrder.clear()
-  merchantCategory.value = {}; merchantRemember.value = {}; merchantErrors.value = {}
+  merchantCategory.value = {}; merchantRemember.value = {}; merchantErrors.value = {};merchantRuleRetries.value={};merchantExcluded.value=[];expandedMerchant.value='';categoryCreateTarget.value=''
 })
 let dialogReturnFocus: HTMLElement | null = null
 watch([drawerTx, drillLabel], async () => {
@@ -322,6 +328,8 @@ const ownerNameDraft = ref('')
 const ownerNameSaving = ref(false)
 async function saveOwnerName(candidate = ownerNameDraft.value) {
   if (ownerNameSaving.value || store.ownerIdentitySaving) return
+  const current=store.ledger.settings.ownerName??''
+  if(candidate.normalize('NFKC').trim()!==current && (current||!candidate.trim())) { const preview=summarizeOwnTransfers(store.ledger.transactions,candidate); if(!confirm(`将${candidate.trim()?'替换':'清空'}本人身份；新识别${preview.count}笔互转。此操作会重算收支，是否确认？`))return }
   ownerNameSaving.value = true
   try {
     const result = await store.setOwnerIdentity(candidate)
@@ -539,7 +547,7 @@ async function previewRestore(event: Event) {
   try {
     if (file.size > 50 * 1024 * 1024) throw new Error('备份文件超过 50 MB，无法在浏览器安全预检')
     restorePlan.value = validateBackup(JSON.parse(await file.text()))
-    feedback.value = `备份预检通过：${restorePlan.value.transactions.length} 笔、${restorePlan.value.accounts.length} 个账户。选择合并或替换后再确认。`
+    feedback.value = `备份结构预检通过：${restorePlan.value.transactions.length} 笔、${restorePlan.value.accounts.length} 个账户；${buildRefundIndex(restorePlan.value).invalid.length} 项无效退款会隔离且不抵扣。选择合并或替换及本人身份后再确认。`
   } catch (e) {
     restorePlan.value = null
     feedback.value = e instanceof Error ? e.message : '备份格式错误'
@@ -551,11 +559,12 @@ async function applyRestore() {
     const next = JSON.parse(JSON.stringify(store.ledger)) as Ledger
     if (restoreMode.value === 'replace') {
       if (!confirm(`将替换当前本地账本 ${next.transactions.length} 笔交易。请确认已备份。`)) return
-      await store.setLedger(restorePlan.value)
+      await store.setLedger(restorePlan.value,restoreIdentity.value === 'backup')
     } else {
       const merge = planBackupMerge(next,restorePlan.value)
       if (merge.conflicts.length) throw new Error(`合并已停止，未修改账本；${merge.conflicts.length}项冲突：${merge.conflicts.join('；')}。请先核对备份，或明确选择替换并确认。`)
-      await store.setLedger(validateBackup(merge.ledger))
+      if(restoreIdentity.value==='backup')merge.ledger.settings.ownerName=restorePlan.value.settings.ownerName
+      await store.setLedger(validateBackup(merge.ledger),restoreIdentity.value==='backup')
     }
     restorePlan.value = null
     restoreFile.value = null
@@ -919,11 +928,11 @@ function openDrillTransaction(tx: Transaction) {
           </div></template
         >
         <template v-else-if="page === 'cashflow'"
-          ><section class="panel"><h2>月度收支核对（已执行剔除标记）</h2><p>收入、支出和图表只计算纳入记录；剔除金额单列，原始流水仍保留。</p><div class="table-scroll"><table><thead><tr><th>月份</th><th>收入</th><th>支出</th><th>结余</th><th>已剔除笔数</th><th>剔除转入</th><th>剔除转出</th></tr></thead><tbody><tr v-for="month in store.analytics.monthly" :key="month.key"><td>{{ month.key }}</td><td>{{ amount(month.inflow) }}</td><td>{{ amount(month.outflow) }}</td><td>{{ amount(month.inflow.minus(month.outflow)) }}</td><td>{{ month.excludedCount }}</td><td>{{ amount(month.excludedInflow) }}</td><td>{{ amount(month.excludedOutflow) }}</td></tr></tbody></table></div></section><div class="metric-ribbon">
+          ><section class="panel"><h2>月度收支核对</h2><div class="button-row"><button @click="cashflowView='effective'">实际收支（退款冲销后）</button><button @click="cashflowView='raw'">原始银行资金流</button></div><p>实际收支按原消费日期、原支付账户，含截至当前已确认退款；跨期/单账户实际收支不等于该期银行变动。</p><table v-if="cashflowView==='raw'"><thead><tr><th>月份</th><th>原始入账</th><th>原始出账</th><th>原始笔数</th></tr></thead><tbody><tr v-for="month in store.analytics.rawMonthly" :key="month.key"><td>{{ month.key }}</td><td>{{ amount(month.inflow) }}</td><td>{{ amount(month.outflow) }}</td><td>{{ month.count }}</td></tr></tbody></table><p v-if="cashflowView==='raw'">原始视图含本人互转、手动剔除及退款发生额，不作为实际收入或消费。</p><p>收入、支出和图表只计算纳入记录；剔除金额单列，原始流水仍保留。</p><div class="table-scroll"><table><thead><tr><th>月份</th><th>收入</th><th>支出</th><th>结余</th><th>已剔除笔数</th><th>剔除转入</th><th>剔除转出</th></tr></thead><tbody><tr v-for="month in store.analytics.monthly" :key="month.key"><td>{{ month.key }}</td><td>{{ amount(month.inflow) }}</td><td>{{ amount(month.outflow) }}</td><td>{{ amount(month.inflow.minus(month.outflow)) }}</td><td>{{ month.excludedCount }}</td><td>{{ amount(month.excludedInflow) }}</td><td>{{ amount(month.excludedOutflow) }}</td></tr></tbody></table></div></section><div class="metric-ribbon">
             <span
-              >收入（已执行剔除标记） <b>{{ amount(store.analytics.inflow) }}</b></span
+              >收入（已执行剔除及退款冲销） <b>{{ amount(store.analytics.inflow) }}</b></span
             ><span
-              >支出（已执行剔除标记） <b>{{ amount(store.analytics.outflow) }}</b></span
+              >支出（已执行剔除及退款冲销） <b>{{ amount(store.analytics.outflow) }}</b></span
             ><span
               >交易笔数 <b>{{ store.analytics.rows.length }} 笔</b></span
             ><span
@@ -1187,7 +1196,7 @@ function openDrillTransaction(tx: Transaction) {
                       }}</small>
                     </td>
                     <td>
-                      <span class="nature-badge" :class="deriveTransactionFacts(row.tx,store.ledger.settings.ownerName,row.annotation).ownTransfer ? 'internal_transfer' : moneyDecimal(row.tx.amount).gt(0) ? 'income' : 'expense'">{{
+                      <span class="nature-badge" :class="deriveTransactionFacts(row.tx,store.ledger.settings.ownerName,row.annotation).ownTransfer ? 'internal_transfer' : moneyDecimal(row.tx.amount).gt(0) ? 'income' : moneyDecimal(row.tx.amount).lt(0) ? 'expense' : 'zero'">{{
                         deriveTransactionFacts(row.tx, store.ledger.settings.ownerName,row.annotation).ownTransfer ? '个人资产调整（本人互转）' : moneyDecimal(row.tx.amount).gt(0) ? '入账' : moneyDecimal(row.tx.amount).lt(0) ? '出账' : '零金额'
                       }}</span><small>{{
                         transactionCategoryLabel(row.tx,row.annotation,store.ledger.categories,store.ledger.settings.ownerName)
@@ -1319,6 +1328,7 @@ function openDrillTransaction(tx: Transaction) {
                 v-for="tab in [
                   { id: 'pending', name: '支出待分类' },
                   { id: 'quality', name: '数据异常' },
+                  { id: 'refunds', name: '退款核对' },
                   { id: 'rules', name: '规则' },
                   { id: 'categories', name: '类别字典' },
                   { id: 'links', name: '关联' },
@@ -1351,9 +1361,10 @@ function openDrillTransaction(tx: Transaction) {
                   }}</b></span
                 >
               </div>
+                <div class="button-row"><input v-model="newCategoryName" maxlength="80" :placeholder="categoryCreateTarget ? `为 ${store.ledger.settings.privacy ? '当前组' : categoryCreateTarget} 新增类别` : '新建全局支出类别（不自动分配）'" :disabled="newCategorySaving" /><button type="button" :disabled="newCategorySaving || !newCategoryName.trim()" @click="addInlineCategory">{{ newCategorySaving ? '正在保存…' : '＋新增支出类别' }}</button></div>
               <div v-if="classificationView === 'pending' && pendingMerchantGroups.length" class="merchant-confirm-list">
                 <h3>同一商户批量确认</h3><p>可归组 {{ pendingMerchantGroups.reduce((n, group) => n + group.count, 0) }} 笔；无法归组 {{ scopedPendingRows.length - pendingMerchantGroups.reduce((n, group) => n + group.count, 0) }} 笔。两者合计等于全账本当前币种待分类。</p>
-                <div class="button-row"><input v-model="newCategoryName" maxlength="80" placeholder="新增支出类别名称" :disabled="newCategorySaving" /><button type="button" :disabled="newCategorySaving || !newCategoryName.trim()" @click="addInlineCategory">{{ newCategorySaving ? '正在保存…' : '＋新增支出类别' }}</button></div>
+
                 <p class="muted">仅按已识别的商户名称归组；支付机构名称和不明确的交易不会自动套用。</p>
                 <TransitionGroup name="merchant" tag="div">
                 <div v-for="group in pendingMerchantGroups" :key="group.key" class="merchant-confirm-row">
@@ -1363,10 +1374,10 @@ function openDrillTransaction(tx: Transaction) {
                     <option value="__own_transfer__">个人资产调整（本人互转，排除收支）</option>
                     <option v-for="category in categoryOptions" :key="category.categoryId" :value="category.categoryId">{{ category.name }}</option>
                   </select>
-                  <label class="checkbox"><input type="checkbox" :disabled="merchantSaving[group.key] || merchantCategory[group.key] === '__own_transfer__'" :checked="merchantRemember[group.key] !== false" @change="merchantRemember[group.key] = ($event.target as HTMLInputElement).checked" />{{ merchantCategory[group.key] === '__own_transfer__' ? '仅剔除本次所选，不保存商户规则' : '以后同商户沿用' }}</label>
-                  <button class="primary" type="button" :disabled="!merchantCategory[group.key] || merchantSaving[group.key] || store.ownerIdentitySaving" @click="confirmMerchant(group.key)">{{ store.ownerIdentitySaving && merchantCategory[group.key] === '__own_transfer__' ? '本机已生效，正在保存…' : merchantSaving[group.key] ? '正在保存…' : merchantCategory[group.key] === '__own_transfer__' ? '确认为本人互转，排除收支' : `确认 ${group.count} 笔` }}</button>
-                  <button type="button" :disabled="merchantSaving[group.key]" @click="expandedMerchant = expandedMerchant === group.key ? '' : group.key">{{ expandedMerchant === group.key ? '收起明细' : '展开核对/排除个别记录' }}</button>
-                  <div v-if="expandedMerchant === group.key" class="merchant-group-details"><p>勾选表示排除本次批量操作；排除个别记录时仅分类本次所选，不保存整组未来规则。</p><div v-for="row in pendingRows.filter(row => group.ids.includes(row.tx.txId)).slice((merchantDetailPage - 1) * 50, merchantDetailPage * 50)" :key="row.tx.txId"><label><input v-model="merchantExcluded" type="checkbox" :value="row.tx.txId" :disabled="merchantSaving[group.key]" />排除</label><button type="button" @click="openTx(row.tx)">{{ row.tx.bookingDate }} · {{ amount(row.tx.amount,row.tx.currency) }} · {{ store.ledger.settings.privacy ? '••••' : row.tx.summary }}</button></div><button :disabled="merchantDetailPage <= 1" @click="merchantDetailPage--">上一页</button><span>{{ merchantDetailPage }} / {{ Math.max(1,Math.ceil(group.count/50)) }}</span><button :disabled="merchantDetailPage * 50 >= group.count" @click="merchantDetailPage++">下一页</button></div>
+                  <label class="checkbox"><input type="checkbox" :disabled="merchantSaving[group.key] || merchantCategory[group.key] === '__own_transfer__'" :checked="merchantRemember[group.key] !== false" @change="merchantRemember[group.key] = ($event.target as HTMLInputElement).checked" />{{ merchantCategory[group.key] === '__own_transfer__' ? '仅剔除本次所选，不保存商户规则' : '以后同商户沿用（全部币种，按商户不按金额）' }}</label>
+                  <button class="primary" type="button" :disabled="!merchantCategory[group.key] || merchantSaving[group.key] || store.ownerIdentitySaving" @click="confirmMerchant(group.key)">{{ store.ownerIdentitySaving && merchantCategory[group.key] === '__own_transfer__' ? '本机已生效，正在保存…' : merchantSaving[group.key] ? '正在保存…' : merchantCategory[group.key] === '__own_transfer__' ? '确认为本人互转，排除收支' : `确认 ${group.targetCount} 笔（排除 ${group.count-group.targetCount} 笔）` }}</button>
+                  <button type="button" @click="categoryCreateTarget=group.key">为此组新增类别</button><button type="button" :disabled="merchantSaving[group.key]" @click="expandedMerchant = expandedMerchant === group.key ? '' : group.key">{{ expandedMerchant === group.key ? '收起明细' : '展开核对/排除个别记录' }}</button>
+                  <div v-if="expandedMerchant === group.key" class="merchant-group-details"><p>勾选表示排除本次批量操作；排除个别记录时仅分类本次所选，不保存整组未来规则。</p><div v-for="row in expandedMerchantRows.slice((merchantDetailPage - 1) * 50, merchantDetailPage * 50)" :key="row.tx.txId"><label><input v-model="merchantExcluded" type="checkbox" :value="row.tx.txId" :disabled="merchantSaving[group.key]" />排除</label><button type="button" @click="openTx(row.tx)">{{ row.tx.bookingDate }} · {{ amount(row.tx.amount,row.tx.currency) }} · {{ store.ledger.settings.privacy ? '••••' : row.tx.summary }}</button></div><button :disabled="merchantDetailPage <= 1" @click="merchantDetailPage--">上一页</button><span>{{ merchantDetailPage }} / {{ Math.max(1,Math.ceil(group.count/50)) }}</span><button :disabled="merchantDetailPage * 50 >= group.count" @click="merchantDetailPage++">下一页</button></div>
                   <p v-if="merchantErrors[group.key]" role="alert">{{ merchantErrors[group.key] }}</p>
                 </div>
                 </TransitionGroup>
@@ -1394,7 +1405,7 @@ function openDrillTransaction(tx: Transaction) {
                           store.ledger.settings.privacy ? '••••' : row.tx.counterpartyName
                         }}</small>
                       </td>
-                      <td>{{ amount(row.tx.amount, row.tx.currency) }}</td>
+                      <td>{{ amount(row.effectiveSigned, row.tx.currency) }}</td>
                       <td>
                         {{ store.ledger.settings.privacy ? '••••' : row.annotation?.reason || '待分类' }}
                         <small v-if="row.annotation?.merchantKey">商户：{{ store.ledger.settings.privacy ? '••••' : row.annotation.merchantKey }}</small>
@@ -1469,6 +1480,7 @@ function openDrillTransaction(tx: Transaction) {
               </div>
             </div>
             <CategoryManager v-else-if="classifyTab === 'categories'" />
+            <RefundPanel v-else-if="classifyTab === 'refunds'" />
             <div v-else>
               <p class="muted">已确认的互转、退款和还款关联独立保存。关联操作可在交易详情中处理。</p>
               <div v-for="link in store.ledger.links.filter(item => item.status === 'confirmed')" :key="link.linkId" class="link-row">
@@ -1501,7 +1513,7 @@ function openDrillTransaction(tx: Transaction) {
                   >选择备份文件<input type="file" accept=".json" @change="previewRestore"
                 /></label>
               </div>
-              <div v-if="restorePlan" class="restore-plan">
+              <div v-if="restorePlan" class="restore-plan"><label>恢复后的本人身份<select v-model="restoreIdentity"><option value="current">保留当前本人身份</option><option value="backup">明确采用备份中的本人身份（包括空配置）</option></select></label>
                 <strong>恢复预检</strong>
                 <p>
                   {{ restoreFile?.name }} · {{ restorePlan.accounts.length }} 个账户 ·
@@ -1672,7 +1684,7 @@ function openDrillTransaction(tx: Transaction) {
           <button class="icon-button" type="button" aria-label="关闭详情" @click="drawerTx = null">×</button>
         </div>
         <div class="drawer-body">
-          <div class="detail-amount">{{ amount(drawerTx.amount, drawerTx.currency) }}</div>
+          <div class="detail-amount">{{ amount(drawerTx.amount, drawerTx.currency) }}</div><p v-if="drawerEffective">原额 {{ amount(drawerEffective.rawSigned,drawerTx.currency) }} · 已退 {{ amount(drawerEffective.refundAllocated,drawerTx.currency) }} · 有效金额 {{ amount(drawerEffective.effectiveSigned,drawerTx.currency) }}</p>
           <p>{{ drawerTx.bookingDate }} {{ drawerTx.transactionTime || '时间未知' }}</p>
           <div class="detail-grid">
             <div

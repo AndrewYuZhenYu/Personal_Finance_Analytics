@@ -1,3 +1,4 @@
+import {getRefundState} from './refunds'
 import { deriveTransactionFacts } from './transactionFacts'
 import { addDays, daysBetween } from './dates'
 import { moneyDecimal } from './money'
@@ -78,65 +79,7 @@ export function internalTransferIds(ledger: Ledger): Set<string> {
     .filter(tx => deriveTransactionFacts(tx, ledger.settings.ownerName, annotations.get(tx.txId)).ownTransfer)
     .map(tx => tx.txId))
 }
-export function refundCandidates(ledger: Ledger): RefundCandidate[] {
-  const annotations = new Map(ledger.annotations.map((a) => [a.txId, a]))
-  const confirmed = new Set(
-    ledger.links
-      .filter((l) => l.status === 'confirmed' && l.type === 'refund')
-      .flatMap((l) => l.txIds.slice(1)),
-  )
-  const result: RefundCandidate[] = []
-  const expenses = new Map<string, Transaction[]>()
-  const txById = new Map(ledger.transactions.map((tx) => [tx.txId, tx]))
-  for (const tx of ledger.transactions) {
-    if (
-      moneyDecimal(tx.amount).gte(0) ||
-      annotations.get(tx.txId)?.nature !== 'expense' ||
-      !tx.counterpartyName
-    )
-      continue
-    const key = `${tx.currency}|${tx.counterpartyName}`
-    const list = expenses.get(key) ?? []
-    list.push(tx)
-    expenses.set(key, list)
-  }
-  const usedByExpense = new Map<string, Decimal>()
-  for (const link of ledger.links.filter((item) => item.status === 'confirmed' && item.type === 'refund')) {
-    const total = link.txIds
-      .slice(1)
-      .reduce((sum, id) => sum.plus(moneyDecimal(txById.get(id)?.amount)), new Decimal(0))
-    const first = link.txIds[0]
-    usedByExpense.set(first, (usedByExpense.get(first) ?? new Decimal(0)).plus(total))
-  }
-  for (const refund of ledger.transactions) {
-    if (moneyDecimal(refund.amount).lte(0) || confirmed.has(refund.txId)) continue
-    for (const expense of expenses.get(`${refund.currency}|${refund.counterpartyName}`) ?? []) {
-      if (
-        expense.txId === refund.txId ||
-        expense.currency !== refund.currency ||
-        moneyDecimal(expense.amount).gte(0) ||
-        annotations.get(expense.txId)?.nature !== 'expense'
-      )
-        continue
-      const gap = daysBetween(expense.bookingDate, refund.bookingDate)
-      if (
-        gap < 0 ||
-        gap > 90 ||
-        !refund.counterpartyName ||
-        refund.counterpartyName !== expense.counterpartyName
-      )
-        continue
-      const used = usedByExpense.get(expense.txId) ?? new Decimal(0)
-      if (moneyDecimal(refund.amount).plus(used).gt(moneyDecimal(expense.amount).abs())) continue
-      result.push({
-        expense,
-        refund,
-        reasons: ['同币种、同商户', `消费后 ${gap} 天`, `退款不超过剩余可退金额`],
-      })
-    }
-  }
-  return result
-}
+export function refundCandidates(ledger:Ledger):RefundCandidate[]{return getRefundState(ledger).candidates.filter(c=>c.purchases.length===1).map(c=>({expense:c.purchases[0]!,refund:c.refund,reasons:c.evidence}))}
 export function balanceChecks(ledger: Ledger): BalanceCheck[] {
   const groups = new Map<string, Transaction[]>()
   for (const tx of ledger.transactions) {

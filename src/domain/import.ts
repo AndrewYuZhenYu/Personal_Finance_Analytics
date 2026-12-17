@@ -77,7 +77,9 @@ export function normalizeTransactionTime(value: unknown): string {
   if (time && !/^([01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/.test(time)) throw new Error('交易时间无效')
   return time
 }
+export type ImportResult = {status:'success'|'cancelled'|'failed'|'busy';added:number;duplicate:number;skipped:number;error:number;message:string}
 export type PreviewRow = {
+  sourceId?:string
   sourceRow: number
   status: 'new' | 'duplicate' | 'suspected' | 'error'
   tx?: Transaction
@@ -100,10 +102,18 @@ export async function sha256(data: ArrayBuffer): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', data)
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('')
 }
-export async function importBatchId(preview: Pick<ImportPreview,'fileHash'|'selectedSheet'>): Promise<string> {
-  const sheet = await sha256(new TextEncoder().encode(preview.selectedSheet).buffer)
-  return `file-${preview.fileHash}-${sheet.slice(0,12)}`
+export async function importPlanHash(preview: ImportPreview):Promise<string>{
+  return sha256(new TextEncoder().encode(JSON.stringify([preview.selectedSheet,preview.rows.map(row=>[row.sourceId??row.sourceRow,row.decision==='keep'||row.status==='duplicate'?'import':'skip',row.tx?[row.tx.bookingDate,row.tx.transactionTime,row.tx.currency,row.tx.amount,row.tx.balance,row.tx.summary,row.tx.counterpartyName]:null])])).buffer)
 }
+export async function importBatchId(preview: ImportPreview): Promise<string> {
+  const sheet = await sha256(new TextEncoder().encode(preview.selectedSheet).buffer), plan = await importPlanHash(preview)
+  return `file-${preview.fileHash}-${sheet.slice(0,12)}-${plan.slice(0,12)}`
+}
+export async function sourceTransactionId(preview:ImportPreview,row:PreviewRow):Promise<string>{
+  return sha256(new TextEncoder().encode(JSON.stringify([preview.fileHash,preview.selectedSheet,row.sourceId??row.sourceRow])).buffer)
+}
+export function normalizeBank(value:string){return normalizeText(value).replace(/\s+/g,'').replace(/(?:股份)?有限公司$/,'')}
+export function normalizeAccountKey(value:string){return normalizeText(value).replace(/[\s·-]/g,'').replace(/＊/g,'*').toUpperCase()}
 export async function readWorkbook(file: File, maxBytes = 15 * 1024 * 1024): Promise<{ workbook: ExcelJS.Workbook; fileHash: string }> {
   if (file.size > maxBytes) throw new Error('文件超过导入大小限制')
   const data = await file.arrayBuffer()
@@ -114,13 +124,13 @@ export async function readWorkbook(file: File, maxBytes = 15 * 1024 * 1024): Pro
   return { workbook, fileHash }
 }
 export function accountIdFor(bank: string, key: string, accounts: Account[]): string | null {
-  const bankName = normalizeText(bank).replace(/\s+/g, '').replace(/(?:股份)?有限公司$/, '')
-  const source = normalizeText(key).replace(/[\s*＊·-]/g, '').toUpperCase()
+  const bankName = normalizeBank(bank)
+  const source = normalizeAccountKey(key)
   const sameBank = accounts.filter((account) =>
-    normalizeText(account.bankName).replace(/\s+/g, '').replace(/(?:股份)?有限公司$/, '') === bankName,
+    normalizeBank(account.bankName) === bankName,
   )
   const exact = sameBank.filter((account) =>
-    account.sourceAccountKeys.some((value) => normalizeText(value).replace(/[\s*＊·-]/g, '').toUpperCase() === source),
+    account.sourceAccountKeys.some((value) => normalizeAccountKey(value) === source),
   )
   if (exact.length === 1) return exact[0].accountId
   if (exact.length > 1 || source.length < 4) return null
@@ -215,7 +225,7 @@ export function parseWorkbook(
   }
   return buildImportPreview(records, fileHash, ledger, { sheetNames, sheetName, warnings, date1904: Boolean(workbook.properties.date1904), onProgress })
 }
-export type StandardRecord = { sourceRow: number; values: Partial<Record<Field, unknown>>; original: Record<string, unknown> }
+export type StandardRecord = { sourceId?:string; sourceRow: number; values: Partial<Record<Field, unknown>>; original: Record<string, unknown> }
 export function buildImportPreview(records: StandardRecord[], fileHash: string, ledger: ImportContext, options: { sheetName?: string; sheetNames?: string[]; warnings?: string[]; date1904?: boolean; onProgress?: (current: number, total: number) => void } = {}): ImportPreview {
   const accounts = [...ledger.accounts], rows: PreviewRow[] = [], bindings: ImportPreview['bindings'] = []
   const warnings = options.warnings ?? [], date1904 = options.date1904 ?? false
@@ -297,6 +307,7 @@ export function buildImportPreview(records: StandardRecord[], fileHash: string, 
         tx.quality.push('原工具标记待核对')
       tx.fingerprint = transactionFingerprint(tx)
       rows.push({
+        sourceId:record.sourceId,
         sourceRow: n,
         status: 'new',
         tx,
@@ -306,6 +317,7 @@ export function buildImportPreview(records: StandardRecord[], fileHash: string, 
       })
     } catch (err) {
       rows.push({
+        sourceId:record.sourceId,
         sourceRow: n,
         status: 'error',
         error: err instanceof Error ? err.message : '未知解析错误',
@@ -331,11 +343,11 @@ export async function attachAccountDigests(preview: ImportPreview, ledger: Impor
   const aliases = new Map<string, string>()
   for (const row of preview.rows) {
     if (!row.tx || !row.account) continue
-    const key = String(row.original['账户标识'] ?? row.account.sourceAccountKeys.find(key => !key.startsWith('sha256:')) ?? '').normalize('NFKC').replace(/[\s*＊·-]/g,'').toUpperCase()
-    const aliasKey = `${row.account.bankName}:${key}`
+    const key = String(row.original['账户标识'] ?? row.account.sourceAccountKeys.find(key => !key.startsWith('sha256:')) ?? '').normalize('NFKC').replace(/[\s·-]/g,'').replace(/＊/g,'*').toUpperCase()
+    const aliasKey = `${normalizeBank(row.account.bankName)}:${key}`
     let digest = aliases.get(aliasKey)
     if (!digest) { digest = `sha256:${await sha256(new TextEncoder().encode(aliasKey).buffer)}`; aliases.set(aliasKey,digest) }
-    const matches = ledger.accounts.filter(account => account.bankName === row.account!.bankName && account.sourceAccountKeys.includes(digest!))
+    const matches = ledger.accounts.filter(account => normalizeBank(account.bankName) === normalizeBank(row.account!.bankName) && account.sourceAccountKeys.includes(digest!))
     if (matches.length > 1) { preview.headerWarnings.push('账户摘要标识存在多个匹配，请明确绑定'); continue }
     const target = matches[0] ?? row.account
     if (target.accountId !== row.tx.accountId) {
@@ -348,7 +360,7 @@ export async function attachAccountDigests(preview: ImportPreview, ledger: Impor
   preview.accounts = preview.accounts.filter(account => preview.rows.some(row => row.tx?.accountId === account.accountId))
   for (const account of preview.accounts) {
     const suffix = account.sourceAccountKeys[0]?.slice(-4)
-    if (suffix && ledger.accounts.some(existing => existing.bankName === account.bankName && existing.sourceAccountKeys.some(key => !key.startsWith('sha256:') && key.endsWith(suffix)))) preview.headerWarnings.push(`新账户「${account.displayName}」仅尾号与历史相似，请明确绑定或确认保留为新账户`)
+    if (suffix && ledger.accounts.some(existing => normalizeBank(existing.bankName) === normalizeBank(account.bankName) && existing.sourceAccountKeys.some(key => !key.startsWith('sha256:') && key.endsWith(suffix)))) preview.headerWarnings.push(`新账户「${account.displayName}」仅尾号与历史相似，请明确绑定或确认保留为新账户`)
   }
   matchImportRows(preview.rows,ledger)
   return preview
@@ -370,5 +382,8 @@ export function bindPreviewAccount(
       row.tx.fingerprint = transactionFingerprint(row.tx)
     }
   preview.accounts = preview.accounts.filter((a) => a.accountId !== newId)
+  const decisions = new Map(preview.rows.filter(row=>row.status==='suspected'&&row.decision!=='pending').map(row=>[row.sourceRow,row.decision]))
   matchImportRows(preview.rows, ledger)
+  for(const row of preview.rows)if(row.status==='suspected'&&decisions.has(row.sourceRow))row.decision=decisions.get(row.sourceRow)!
+  preview.headerWarnings=preview.headerWarnings.filter(message=>!message.includes(candidate.displayName))
 }

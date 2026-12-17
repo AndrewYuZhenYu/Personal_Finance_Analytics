@@ -1,3 +1,4 @@
+import {buildAnalysisRows} from './refunds'
 import { deriveTransactionFacts } from './transactionFacts'
 import { CATEGORIES, classifyBatch, merchantIdentity, type Classification, type ClassifierInput } from '../vendor/finance_classification/classifier.mjs'
 import { moneyDecimal } from './money'
@@ -98,11 +99,12 @@ export function prepareUserRule(input: Omit<Rule,'ruleId'|'version'|'createdAt'|
   return { ...input, nature:'expense', value, operator, ruleId:previous?.ruleId ?? newId, version:(previous?.version ?? 0)+1, createdAt:previous?.createdAt ?? now, updatedAt:now }
 }
 export function planRuleChanges(ledger: Ledger, rules = ledger.rules): {next:Annotation; expectedRevision:number}[] {
+  const amounts=new Map(buildAnalysisRows(ledger).map(row=>[row.tx.txId,row.effectiveSigned]))
   const predictions = classifyMany(ledger.transactions,ledger.accounts,rules,ledger.categories,ledger.settings.ownerName,ledger.annotations)
   const annotations = new Map(ledger.annotations.map(a=>[a.txId,a]))
   return ledger.transactions.flatMap((tx,index)=>{
     const old = annotations.get(tx.txId), facts = deriveTransactionFacts(tx,ledger.settings.ownerName,old)
-    if (old?.manualLocked || !facts.included || facts.direction !== 'outflow') return []
+    if (old?.manualLocked || !facts.included || facts.direction !== 'outflow' || !amounts.get(tx.txId)?.lt(0)) return []
     const next: Annotation = {...old,...predictions[index]!,userNote:old?.userNote ?? '',tags:old?.tags ?? [],revision:(old?.revision ?? 0)+1}
     if (old && Object.keys(next).filter(key=>!['updatedAt','revision'].includes(key)).every(key=>JSON.stringify(old[key as keyof Annotation]) === JSON.stringify(next[key as keyof Annotation]))) return []
     return [{next,expectedRevision:old?.revision ?? 0}]

@@ -1,3 +1,4 @@
+import { importPlanHash, sourceTransactionId, type ImportResult } from '../domain/import'
 import { completeBatchIds } from '../domain/importVisibility'
 import { cloudTransactionError } from '../domain/cloudContract'
 import { metadataCache } from './metadataState'
@@ -21,13 +22,14 @@ import {
   collection,
   doc,
   getDocs,
+  getDocsFromServer,
+  documentId,
   getDoc,
   query,
   where,
   onSnapshot,
   runTransaction,
   setDoc,
-  deleteDoc,
   writeBatch,
   type Firestore,
   type Unsubscribe,
@@ -125,6 +127,7 @@ const names = [
   'importBatches',
   'coverage',
   'settings',
+  'refundAllocations',
 ] as const
 function cleanTx(tx: Transaction): Transaction {
   return {
@@ -143,8 +146,18 @@ function cleanTx(tx: Transaction): Transaction {
 function root(uid: string, name: string) {
   return collection(initFirebase().db, 'users', uid, name)
 }
+export async function ensureCloudCategories(uid:string) {
+  const {db}=initFirebase()
+  const defaults=emptyLedger().categories
+  await runTransaction(db,async transaction=>{
+    const refs=defaults.map(category=>doc(db,'users',uid,'categories',category.categoryId))
+    const snapshots=await Promise.all(refs.map(ref=>transaction.get(ref)))
+    defaults.forEach((category,index)=>{if(!snapshots[index]!.exists())transaction.set(refs[index]!,category)})
+  })
+}
 export async function loadCloud(uid: string, trusted = cloudCacheTrusted()): Promise<Ledger> {
   initFirebase(trusted)
+  if(navigator.onLine)await ensureCloudCategories(uid)
   const result = emptyLedger()
   const docs = await Promise.all(names.map((name) => getDocs(root(uid, name))))
   const values = docs.map((s) => s.docs.map((d) => d.data()))
@@ -172,44 +185,43 @@ export async function loadCloud(uid: string, trusted = cloudCacheTrusted()): Pro
   result.batches = values[6] as Ledger['batches']
   result.coverage = values[7] as Ledger['coverage']
   result.settings = (values[8][0] as Ledger['settings']) ?? result.settings
+  result.refundAllocations = values[9] as NonNullable<Ledger['refundAllocations']>
   const completed = completeBatchIds(result.transactions,result.batches)
   result.transactions = result.transactions.filter((t) => t.batchIds.some((id) => completed.has(id)))
   const visibleIds = new Set(result.transactions.map(tx => tx.txId))
   result.annotations = result.annotations.filter(a => visibleIds.has(a.txId))
-  result.links = result.links.filter(link => link.txIds.every(id => visibleIds.has(id)))
+  result.links = result.links.filter(link => link.type==='refund'||link.txIds.every(id => visibleIds.has(id)))
+  cloudLedgerTrusted.set(result,!docs[8]!.metadata.fromCache)
   result.schemaVersion = SCHEMA_VERSION
   return result
 }
+export const cloudLedgerTrusted=new WeakMap<Ledger,boolean>()
 export function watchCloud(
   uid: string,
-  update: (patch: Partial<Ledger>, status: 'cache' | 'pending' | 'synced') => void,
+  update: (patch: Partial<Ledger>, status: 'cache' | 'pending' | 'synced',source?:{name:string;trusted:boolean}) => void,
   onError: (message: string) => void,
 ): Unsubscribe {
   const states: ('cache' | 'pending' | 'synced')[] = names.map(() => 'cache')
+  const initialized=names.map(()=>false)
+  const documents=names.map(()=>new Map<string,Record<string,unknown>>())
   const subscriptions = names.map((name, index) =>
     onSnapshot(
       root(uid, name),
       { includeMetadataChanges: true },
       (snapshot) => {
-        const list = snapshot.docs.map((d) => d.data())
+        const currentStatus=snapshot.metadata.hasPendingWrites?'pending':snapshot.metadata.fromCache?'cache':'synced'
+        states[index]=currentStatus
+        if(initialized[index]&&!snapshot.docChanges().length){update(name==='settings'?{settings:(snapshot.docs[0]?.data()??emptyLedger().settings) as Ledger['settings']}:{},states.includes('pending')?'pending':states.includes('cache')?'cache':'synced',{name,trusted:currentStatus==='synced'});return}
+        initialized[index]=true
+        const currentDocuments=documents[index]!
+        for(const change of snapshot.docChanges()){if(change.type==='removed')currentDocuments.delete(change.doc.id);else{const data=change.doc.data();currentDocuments.set(change.doc.id,name==='transactions'?{...data,counterpartyIdentifier:'',legacyCounterparty:'',extraFields:'',rawColumns:'',provenance:'',sourceRemark:data.sourceRemark??'',sourceDateTimeText:'',sourceReviewNote:''}:data)}}
+        const list=[...currentDocuments.values()]
         const key: keyof Ledger =
           name === 'importBatches' ? 'batches' : name === 'settings' ? 'settings' : (name as keyof Ledger)
         const value =
           name === 'settings'
             ? list[0]
-            : name === 'transactions'
-              ? list.map((x) => ({
-                  ...x,
-                  counterpartyIdentifier: '',
-                  legacyCounterparty: '',
-                  extraFields: '',
-                  rawColumns: '',
-                  provenance: '',
-                  sourceRemark: x.sourceRemark ?? '',
-                  sourceDateTimeText: '',
-                  sourceReviewNote: '',
-                }))
-              : list
+            : list
         if (['accounts', 'categories', 'rules', 'links', 'coverage', 'settings'].includes(name)) {
           for (const key of metadataCache.keys()) if (key.startsWith(`${uid}/${name}/`)) metadataCache.delete(key)
           for (const item of snapshot.docs) metadataCache.set(`${uid}/${name}/${item.id}`, stable(item.data()))
@@ -222,6 +234,7 @@ export function watchCloud(
         update(
           { [key]: name === 'settings' ? (value ?? emptyLedger().settings) : name === 'categories' ? ensureSevenCategories(list as Ledger['categories']) : name === 'rules' && !list.length ? emptyLedger().rules : value } as Partial<Ledger>,
           states.includes('pending') ? 'pending' : states.includes('cache') ? 'cache' : 'synced',
+          {name,trusted:currentStatus==='synced'},
         )
       },
       (err) => onError(err.message),
@@ -234,13 +247,14 @@ export async function commitCloudImport(
   preview: ImportPreview,
   context: Ledger,
   onProgress?: (completed: number, total: number) => void,
+  onResult?: (result:ImportResult)=>void,
 ): Promise<number> {
   if (!navigator.onLine) throw new Error('正式云导入需要在线连接')
   const { db } = initFirebase()
   const rows = preview.rows.filter((r) => r.tx && (r.decision === 'keep' || r.status === 'duplicate'))
   if (!rows.length) throw new Error('没有可导入的交易')
   for (const row of rows) { const error = cloudTransactionError(row.tx!); if (error) throw new Error(`第${row.sourceRow}行：${error}`) }
-  const planHash = await sha256(new TextEncoder().encode(stable({ sheet: preview.selectedSheet, rows: preview.rows.map(row => ({ sourceRow: row.sourceRow, decision: row.decision, original: row.original, parsed: row.tx ? { date: row.tx.bookingDate, time: row.tx.transactionTime, currency: row.tx.currency, amount: row.tx.amount, balance: row.tx.balance, summary: row.tx.summary, counterparty: row.tx.counterpartyName, reference: row.tx.reference } : null })) })).buffer)
+  const planHash=await importPlanHash(preview)
   let batchId = await importBatchId(preview)
   const currentBatch = await getDoc(doc(db,'users',uid,'importBatches',batchId))
   if (!currentBatch.exists()) { const legacy = await getDoc(doc(db,'users',uid,'importBatches',`file-${preview.fileHash}`)); if (legacy.exists() && legacy.data().status !== 'complete') batchId = legacy.id }
@@ -248,7 +262,7 @@ export async function commitCloudImport(
   const resumed = await runTransaction(db, async (transaction) => {
     const prior = await transaction.get(batchRef)
     if (prior.data()?.planHash && prior.data()?.planHash !== planHash) throw new Error('此中断批次的工作表、映射或选择已改变，请恢复原处理计划后重试')
-    if (prior.data()?.status === 'complete') throw new Error('此文件已完成云端导入')
+    if(prior.data()?.status==='revoking'||prior.data()?.status==='failed')throw new Error('此导入计划正在撤销或已撤销，请改变明确选择生成新计划')
     if (!prior.exists())
       transaction.set(batchRef, {
         batchId,
@@ -269,10 +283,11 @@ export async function commitCloudImport(
       query(root(uid, 'transactions'), where('batchIds', 'array-contains', batchId)),
     )
     const rowsBySource = new Map(preview.rows.map((row) => [row.sourceRow, row]))
+    const rowsById=new Map(await Promise.all(preview.rows.filter(row=>row.tx).map(async row=>[await sourceTransactionId(preview,row),row] as const)))
     const accountIds = new Map<string, string>()
     for (const snapshot of partial.docs) {
       const previous = snapshot.data() as Transaction
-      const current = (previous.batchIds[0] !== batchId ? preview.rows.find(row => row.tx?.fingerprint === previous.fingerprint) : rowsBySource.get(previous.sourceRow))
+      const current = (previous.batchIds[0] !== batchId ? preview.rows.find(row => row.tx?.fingerprint === previous.fingerprint) : (rowsById.get(previous.txId)??rowsBySource.get(previous.sourceRow)))
       if (!current?.tx || (current.decision !== 'keep' && current.status !== 'duplicate')) throw new Error('中断批次中已写入的源行不在本次选择中，请恢复原选择')
       if (context.accounts.some(a => a.accountId === current.tx!.accountId) && current.tx.accountId !== previous.accountId) throw new Error('重试账户映射与已提交记录不同，请恢复原映射')
       const oldId = accountIds.get(current.tx.accountId)
@@ -290,7 +305,7 @@ export async function commitCloudImport(
     }
     for (const account of preview.accounts) { const target = accountIds.get(account.accountId); if (target) for (const sourceKey of account.sourceAccountKeys) preview.bindings.push({sourceBank:account.bankName,sourceKey,accountId:target}) }
     preview.accounts = preview.accounts.filter((account) => !accountIds.has(account.accountId))
-    for (const snapshot of partial.docs) { const previous = snapshot.data() as Transaction; const current = (previous.batchIds[0] !== batchId ? preview.rows.find(row => row.tx?.fingerprint === previous.fingerprint) : rowsBySource.get(previous.sourceRow))?.tx; if (!current || current.fingerprint !== previous.fingerprint) throw new Error('旧中断批次与当前文件/映射不一致，已停止恢复') }
+    for (const snapshot of partial.docs) { const previous = snapshot.data() as Transaction; const current = (previous.batchIds[0] !== batchId ? preview.rows.find(row => row.tx?.fingerprint === previous.fingerprint) : (rowsById.get(previous.txId)??rowsBySource.get(previous.sourceRow)))?.tx; if (!current || current.fingerprint !== previous.fingerprint) throw new Error('旧中断批次与当前文件/映射不一致，已停止恢复') }
     await setDoc(batchRef, { planHash }, { merge: true })
   }
   const accountsBatch = writeBatch(db)
@@ -309,7 +324,7 @@ export async function commitCloudImport(
     [...context.accounts, ...preview.accounts],
     context.rules, context.categories, context.settings.ownerName,
   )
-  let added = 0, duplicates = 0,
+  let added = 0, duplicates = 0, sourceWarnings = 0,
     total = 0,
     lastCheckpoint = 0
   const occurrenceCounts = new Map<string,number>()
@@ -318,15 +333,17 @@ export async function commitCloudImport(
     const tx = row.tx!
     const strong = Boolean(tx.reference || (tx.transactionTime && tx.balance))
     const key = strong ? await sha256(new TextEncoder().encode(`${tx.fingerprint}:${occurrences[index]}`).buffer) : null
-    const txId = await sha256(new TextEncoder().encode(`${preview.fileHash}:${preview.selectedSheet}:${row.sourceRow}`).buffer)
+    const txId=await sourceTransactionId(preview,row)
     const known = row.status === 'duplicate' ? context.transactions.filter(existing => existing.fingerprint === tx.fingerprint).sort((a,b)=>a.sourceRow-b.sourceRow || a.txId.localeCompare(b.txId))[occurrences[index]! - 1] : undefined
     return { tx, txId, knownRef: known ? doc(db,'users',uid,'transactions',known.txId) : null, identityRef: key ? doc(db, 'users', uid, 'fingerprints', key) : null, txRef: doc(db, 'users', uid, 'transactions', txId), annotation: { ...predictions[index], txId }, safe: cleanTx({ ...tx, txId, batchIds: [batchId] }) }
   }))
   // Bounded transactions: all identity, row and owning-batch reads precede writes.
   for (let start = 0; start < plans.length; start += 40) {
     const chunk = plans.slice(start, start + 40)
-    let outcome: {created:number;existing:number;duplicate:number}
+    let outcome: {created:number;existing:number;duplicate:number;owned:number;warnings:number}
     try { outcome = await runTransaction(db, async transaction => {
+      const destination=await transaction.get(batchRef)
+      if(!destination.exists()||['revoking','failed'].includes(destination.data().status))throw new Error('目标计划已撤销或正在撤销')
       const states = await Promise.all(chunk.map(async plan => ({ plan, prior: plan.identityRef ? await transaction.get(plan.identityRef) : null, existing: await transaction.get(plan.txRef), known: plan.knownRef ? await transaction.get(plan.knownRef) : null })))
       const owners = await Promise.all(states.map(async state => {
         if (state.existing.exists() || (!state.prior?.exists() && !state.known?.exists())) return null
@@ -336,12 +353,15 @@ export async function commitCloudImport(
         if (!ownerTx.exists() || !batches.some(batch => batch.data()?.status === 'complete')) throw new Error('相同交易属于未完成或不完整的批次，请先恢复原批次')
         return ownerTx
       }))
-      let created = 0, existing = 0, duplicate = 0
+      let created = 0, existing = 0, duplicate = 0, owned=0, warnings=0
       const writtenIdentities = new Set<string>()
       for (const [index, { plan, prior, existing: stored }] of states.entries()) {
         if (stored.exists()) {
           if (stored.data().fingerprint !== plan.safe.fingerprint) throw new Error('中断批次来源行与当前解析结果不一致，已停止覆盖')
           existing++
+          const ids=stored.data().batchIds as string[]
+          if(ids[0]===batchId)owned++
+          if(!ids.includes(batchId)){if(ids.length<10)transaction.update(plan.txRef,{batchIds:[...ids,batchId]});else warnings++}
           if (plan.identityRef && !prior?.exists()) transaction.set(plan.identityRef, { txId: plan.txId, batchId, accountId: plan.tx.accountId, currency: plan.tx.currency, createdAt: plan.safe.createdAt })
           continue
         }
@@ -349,8 +369,8 @@ export async function commitCloudImport(
         if (owner) {
           const ids = owner.data().batchIds as string[]
           if (!ids.includes(batchId)) {
-            if (ids.length >= 10) throw new Error('交易来源批次数达到安全上限，请保留原始文件并联系维护者')
-            transaction.update(owner.ref, { batchIds: [...ids, batchId] })
+            if(ids.length>=10)warnings++
+            else transaction.update(owner.ref,{batchIds:[...ids,batchId]})
           }
           if (plan.identityRef && !prior?.exists()) transaction.set(plan.identityRef,{ txId:owner.id,batchId:ids[0],accountId:plan.tx.accountId,currency:plan.tx.currency,createdAt:plan.safe.createdAt })
           duplicate++; continue
@@ -362,14 +382,15 @@ export async function commitCloudImport(
         if (plan.identityRef) transaction.set(plan.identityRef, { txId: plan.txId, batchId, accountId: plan.tx.accountId, currency: plan.tx.currency, createdAt: plan.safe.createdAt })
         created++
       }
-      return { created, existing, duplicate }
+      return { created, existing, duplicate,owned,warnings }
     })
     } catch (error) { throw new Error(`导入未完成：此前已确认新增${added}笔、本批已有${total}笔；当前分块需重连核对后恢复。${error instanceof Error ? error.message : '网络错误'}`) }
-    added += outcome.created; total += outcome.created + outcome.existing; duplicates += outcome.duplicate
+    added += outcome.created; total += outcome.created + outcome.owned; duplicates += outcome.duplicate+outcome.existing;sourceWarnings+=outcome.warnings
     onProgress?.(Math.min(start + 40, plans.length), plans.length)
     if (total - lastCheckpoint >= 100) { await setDoc(batchRef, { count: total }, { merge: true }); lastCheckpoint = total }
   }
   await setDoc(batchRef, { status: 'complete', count: total, duplicateCount: duplicates, skippedCount: preview.rows.filter(row => row.decision === 'skip' && row.status !== 'duplicate').length }, { merge: true })
+  onResult?.({status:'success',added,duplicate:duplicates,skipped:preview.rows.filter(row=>row.decision==='skip'&&row.status!=='duplicate').length,error:preview.rows.filter(row=>row.status==='error').length,message:sourceWarnings?`${sourceWarnings}条重复交易的额外来源超过10项，未登记新来源，不能据本批撤销这些交易；新增不受影响`:'本次实际入库结果'})
   return added
 }
 export async function updateCloudAnnotation(uid: string, next: Annotation, expectedRevision: number) {
@@ -380,6 +401,11 @@ export async function updateCloudAnnotation(uid: string, next: Annotation, expec
     if ((old.data()?.revision ?? 0) !== expectedRevision) throw new Error('分类版本冲突，请刷新云账本后重试')
     transaction.set(ref, next)
   })
+}
+export async function readServerAnnotations(uid:string,ids:string[]){
+  const found:Annotation[]=[]
+  for(let offset=0;offset<ids.length;offset+=25){const snapshot=await getDocsFromServer(query(root(uid,'annotations'),where(documentId(),'in',ids.slice(offset,offset+25))));found.push(...snapshot.docs.map(doc=>doc.data() as Annotation))}
+  return found
 }
 export type AnnotationChange = { next: Annotation; expectedRevision: number }
 export type AnnotationBatchResult = { succeeded: string[]; conflicts: string[]; failed: string[]; errors: string[] }
@@ -407,52 +433,39 @@ export async function updateCloudAnnotations(uid: string, changes: AnnotationCha
       result.conflicts.push(...outcome.conflicts)
     } catch (error) {
       // A transport failure may have committed. Re-read before reporting success or retrying.
-      for (const change of chunk) {
-        try {
-          const snapshot = await getDoc(doc(db, 'users', uid, 'annotations', change.next.txId))
-          if (snapshot.exists() && stable(snapshot.data()) === stable(change.next)) result.succeeded.push(change.next.txId)
-          else result.failed.push(change.next.txId)
-        } catch { result.failed.push(change.next.txId) }
-      }
+      try{
+        const current=new Map((await readServerAnnotations(uid,chunk.map(change=>change.next.txId))).map(a=>[a.txId,a]))
+        for(const change of chunk){const actual=current.get(change.next.txId);if(actual&&stable(actual)===stable(change.next))result.succeeded.push(change.next.txId);else if(actual&&actual.revision>change.expectedRevision)result.conflicts.push(change.next.txId);else result.failed.push(change.next.txId)}
+      }catch{result.failed.push(...chunk.map(change=>change.next.txId));result.errors.push('服务器复核未完成，结果待核对，未使用缓存冒充确认')}
       result.errors.push(error instanceof Error ? error.message : '网络异常，请重连核对后重试')
     }
   }
   return result
 }
-export async function removeCloudBatch(uid: string, batchId: string): Promise<void> {
-  if (!navigator.onLine) throw new Error('云端批次删除需要在线连接')
-  const { db } = initFirebase()
-  const batchRef = doc(db, 'users', uid, 'importBatches', batchId)
-  const existing = await getDoc(batchRef)
-  if (!existing.exists()) throw new Error('云端批次不存在')
-  await setDoc(batchRef, { status: 'failed' }, { merge: true })
-  const transactions = await getDocs(query(root(uid, 'transactions'), where('batchIds', 'array-contains', batchId)))
-  const exclusive = transactions.docs.filter(item => (item.data().batchIds as string[]).length === 1)
-  const shared = transactions.docs.filter(item => (item.data().batchIds as string[]).length > 1)
-  const ids = new Set(exclusive.map(item => item.id))
-  for (const item of shared) await runTransaction(db, async transaction => { const latest = await transaction.get(item.ref); if (!latest.exists()) return; const batchIds = (latest.data().batchIds as string[]).filter(id => id !== batchId); if (!batchIds.length) throw new Error('来源引用已改变，请刷新后重试'); transaction.update(item.ref, { batchIds }) })
-  const links = await getDocs(root(uid, 'links'))
-  const fingerprints = await getDocs(query(root(uid, 'fingerprints'), where('batchId', '==', batchId)))
-  const fingerprintRefs = new Map<string, typeof fingerprints.docs[number]['ref']>()
-  for (const item of fingerprints.docs) if (ids.has(String(item.data().txId))) fingerprintRefs.set(String(item.data().txId), item.ref)
-  for (const item of exclusive) {
-    if (fingerprintRefs.has(item.id)) continue
-    const tx = item.data() as Transaction
-    if (!tx.reference && !(tx.transactionTime && tx.balance)) continue
-    const legacy = await getDocs(query(root(uid, 'fingerprints'), where('txId', '==', item.id)))
-    for (const fingerprint of legacy.docs) fingerprintRefs.set(item.id, fingerprint.ref)
+export async function removeCloudBatch(uid:string,batchId:string):Promise<void>{
+  const {db}=initFirebase(),batchRef=doc(db,'users',uid,'importBatches',batchId)
+  await runTransaction(db,async transaction=>{const batch=await transaction.get(batchRef);if(!batch.exists())return;transaction.update(batchRef,{status:'revoking'})})
+  // An interrupted operation remains revoking and is safe to call again.
+  const records=await getDocs(query(root(uid,'transactions'),where('batchIds','array-contains',batchId)))
+  for(const record of records.docs){
+    const fingerprints=await getDocs(query(root(uid,'fingerprints'),where('txId','==',record.id)))
+    const links=await getDocs(query(root(uid,'links'),where('txIds','array-contains',record.id)))
+    await runTransaction(db,async transaction=>{
+      const current=await transaction.get(record.ref), journal=await transaction.get(batchRef)
+      if(!current.exists()||!journal.exists())return
+      if(journal.data().status!=='revoking')throw new Error('批次撤销状态已改变，请刷新重试')
+      const ids=(current.data().batchIds as string[]).filter(id=>id!==batchId)
+      const otherBatches=await Promise.all(ids.map(id=>transaction.get(doc(db,'users',uid,'importBatches',id))))
+      const latestFingerprints=await Promise.all(fingerprints.docs.map(item=>transaction.get(item.ref)))
+      const latestLinks=await Promise.all(links.docs.map(item=>transaction.get(item.ref)))
+      const valid=ids.filter((_,index)=>otherBatches[index]?.exists()&&!['failed','revoking'].includes(otherBatches[index]!.data()?.status))
+      if(valid.length){transaction.update(record.ref,{batchIds:valid});return}
+      transaction.delete(record.ref);transaction.delete(doc(db,'users',uid,'annotations',record.id))
+      for(const item of latestFingerprints)if(item.exists()&&item.data().txId===record.id)transaction.delete(item.ref)
+      for(const item of latestLinks)if(item.exists()&&item.data().type!=='refund'&&item.data().status==='confirmed')transaction.update(item.ref,{status:'removed',revision:item.data().revision+1})
+    })
   }
-  const refs = [
-    ...exclusive.flatMap((item) => [item.ref, doc(db, 'users', uid, 'annotations', item.id)]),
-    ...fingerprintRefs.values(),
-    ...links.docs.filter((item) => (item.data().txIds as string[] | undefined)?.some((id) => ids.has(id))).map((item) => item.ref),
-  ]
-  for (let i = 0; i < refs.length; i += 100) {
-    const writes = writeBatch(db)
-    for (const ref of refs.slice(i, i + 100)) writes.delete(ref)
-    await writes.commit()
-  }
-  await deleteDoc(batchRef)
+  await runTransaction(db,async transaction=>{const batch=await transaction.get(batchRef);if(batch.exists())transaction.update(batchRef,{status:'failed',count:0})})
 }
 export async function saveCloudOwnerIdentity(uid: string, ownerName: string, expectedName: string) {
   const { db } = initFirebase()

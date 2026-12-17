@@ -1,20 +1,21 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { balanceChecks, refundCandidates, transferCandidates } from '../domain/reconciliation'
+import { computed, ref, watch } from 'vue'
+import { balanceChecks, transferCandidates } from '../domain/reconciliation'
 import { formatAmount } from '../domain/money'
 import { useLedgerStore } from '../stores/ledger'
 const store = useLedgerStore()
 const transfers = computed(() => transferCandidates(store.ledger))
-const refunds = computed(() => refundCandidates(store.ledger))
 const checks = computed(() => balanceChecks(store.ledger))
 const message = ref('')
-const transferPage = ref(1), refundPage = ref(1), balancePage = ref(1), saving = ref(false)
+const transferPage = ref(1), balancePage = ref(1), saving = ref(false)
+watch(()=>transfers.value.length,count=>{transferPage.value=Math.min(transferPage.value,Math.max(1,Math.ceil(count/100)))})
+watch(()=>checks.value.length,count=>{balancePage.value=Math.min(balancePage.value,Math.max(1,Math.ceil(count/100)))})
 async function link(type: 'transfer' | 'refund', ids: string[]) {
   if (saving.value) return
   saving.value = true
   try {
     await store.addLink(type, ids)
-    message.value = '辅助关联已保存，不改变基础收支'
+    message.value = type === 'refund' ? '退款分配已处理，实际收支按有效额重算' : '辅助关联已保存'
   } catch (e) {
     message.value = e instanceof Error ? e.message : '确认失败'
   } finally { saving.value = false }
@@ -54,33 +55,7 @@ function label(id: string) {
     </div>
     <div v-if="!transfers.length" class="empty-small">暂无具有对手证据的自有账户转账候选。</div>
     <div class="pagination"><button :disabled="transferPage <= 1" @click="transferPage--">上一页</button><span>{{ transferPage }} / {{ Math.max(1, Math.ceil(transfers.length / 100)) }}</span><button :disabled="transferPage * 100 >= transfers.length" @click="transferPage++">下一页</button></div>
-    <h3>退款候选 · {{ refunds.length }}</h3>
-    <div
-      v-for="candidate in refunds.slice((refundPage - 1) * 100, refundPage * 100)"
-      :key="candidate.expense.txId + '-' + candidate.refund.txId"
-      class="reconcile-row"
-    >
-      <div>
-        <strong
-          >{{ candidate.refund.bookingDate }} ·
-          {{ store.ledger.settings.privacy ? '••••' : candidate.refund.counterpartyName }}</strong
-        ><span
-          >{{
-            formatAmount(candidate.refund.amount, candidate.refund.currency, store.ledger.settings.privacy)
-          }}
-          · {{ store.ledger.settings.privacy ? '••••' : candidate.reasons.join('；') }}</span
-        >
-      </div>
-      <button
-        class="ghost"
-        type="button"
-        :disabled="saving" @click="link('refund', [candidate.expense.txId, candidate.refund.txId])"
-      >
-        确认退款
-      </button>
-    </div>
-    <div v-if="!refunds.length" class="empty-small">暂无可依据商户和金额核对的退款候选。</div>
-    <div class="pagination"><button :disabled="refundPage <= 1" @click="refundPage--">上一页</button><span>{{ refundPage }} / {{ Math.max(1, Math.ceil(refunds.length / 100)) }}</span><button :disabled="refundPage * 100 >= refunds.length" @click="refundPage++">下一页</button></div>
+    <p>退款抵扣请使用独立“退款核对”标签；这里的转账关联仅作辅助记录。</p>
     <h3>余额链 · {{ checks.length }} 对</h3>
     <div class="stat-strip">
       <span
