@@ -1,113 +1,59 @@
-import { readFileSync } from 'node:fs'
-import { expect, test, vi } from 'vitest'
-import ExcelJS from 'exceljs'
-import { initializeTestEnvironment } from '@firebase/rules-unit-testing'
-import { doc, setDoc } from 'firebase/firestore'
-import { STANDARD_HEADERS, parseWorkbook, sha256 } from '../../src/domain/import'
-import { emptyLedger } from '../../src/fixtures/demo'
-import {
-  commitCloudImport,
-  initFirebase,
-  loadCloud,
-  logoutCloud,
-  registerEmail,
-  updateCloudAnnotation,
-} from '../../src/repositories/cloud'
+import {readFileSync} from 'node:fs'
+import {expect,test,vi} from 'vitest'
+import {createUserWithEmailAndPassword} from 'firebase/auth'
+import {initializeTestEnvironment} from '@firebase/rules-unit-testing'
+import {doc,getDoc,getDocs,collection} from 'firebase/firestore'
+import {attachAccountDigests,buildImportPreview,importBatchId,STANDARD_HEADERS,type StandardRecord} from '../../src/domain/import'
+import {emptyLedger} from '../../src/fixtures/demo'
+import {buildRefundIndex} from '../../src/domain/refunds'
+import {commitCloudImport,initFirebase,loadCloud,logoutCloud,removeCloudBatch} from '../../src/repositories/cloud'
+import {saveRefundChanges} from '../../src/repositories/refunds'
 
-test('Emulator 云端导入、读取、修订与重复拦截', async () => {
-  vi.stubGlobal('navigator', { onLine: true })
-  const env = await initializeTestEnvironment({
-    projectId: 'demo-pfa',
-    firestore: { host: '127.0.0.1', port: 8080, rules: readFileSync('firestore.rules', 'utf8') },
-  })
-  try {
-    const user = await registerEmail(`test-${Date.now()}@example.invalid`, 'local-emulator-password')
-    await env.withSecurityRulesDisabled(async (context) => {
-      await setDoc(doc(context.firestore(), 'authorizedUsers', user.uid), { allowed: true })
-    })
-    const workbook = new ExcelJS.Workbook()
-    const sheet = workbook.addWorksheet('交易总表')
-    sheet.addRow([...STANDARD_HEADERS])
-    const values = Array<string | number>(STANDARD_HEADERS.length).fill('')
-    values[0] = '2026-12-01'
-    values[2] = '虚构银行'
-    values[3] = 'SYNTHETIC-0001'
-    values[4] = 'CNY'
-    values[5] = '-12.34'
-    values[6] = '987.66'
-    values[7] = '虚构午餐'
-    values[8] = '虚构饭馆'
-    values[11] = 'DEMO-REF-1'
-    sheet.addRow(values)
-    const preview = parseWorkbook(workbook, 'a'.repeat(64), emptyLedger())
-    expect(preview.rows[0].status).toBe('new')
-    expect(await commitCloudImport(user.uid, preview)).toBe(1)
-    const ledger = await loadCloud(user.uid)
-    expect(ledger.transactions).toHaveLength(1)
-    expect(ledger.accounts).toHaveLength(1)
-    expect(ledger.transactions[0].amount.minor).toBe('-1234')
-    expect(ledger.transactions[0].counterpartyName).toBe('虚构饭馆')
-    expect(ledger.annotations[0].nature).toBe('unknown')
-    await updateCloudAnnotation(
-      user.uid,
-      {
-        ...ledger.annotations[0],
-        nature: 'expense',
-        categoryId: 'food-2',
-        classificationStatus: 'manual',
-        confidenceTier: '人工',
-        manualLocked: true,
-        revision: 2,
-      },
-      1,
-    )
-    expect((await loadCloud(user.uid)).annotations[0].nature).toBe('expense')
-    await expect(commitCloudImport(user.uid, preview)).rejects.toThrow('已完成')
-
-    const resumedWorkbook = new ExcelJS.Workbook()
-    const resumedSheet = resumedWorkbook.addWorksheet('交易总表')
-    resumedSheet.addRow([...STANDARD_HEADERS])
-    resumedSheet.addRow(values)
-    const second = [...values]
-    second[11] = 'DEMO-REF-2'
-    resumedSheet.addRow(second)
-    const secondHash = 'b'.repeat(64)
-    const partialPreview = parseWorkbook(resumedWorkbook, secondHash, emptyLedger())
-    const batchId = `file-${secondHash}`
-    const originalAccount = partialPreview.accounts[0]
-    const originalTx = partialPreview.rows[0].tx!
-    const firstId = await sha256(new TextEncoder().encode(`${secondHash}:交易总表:2`).buffer as ArrayBuffer)
-    const db = initFirebase().db
-    await setDoc(doc(db, 'users', user.uid, 'accounts', originalAccount.accountId), {
-      ...originalAccount,
-      sourceAccountKeys: originalAccount.sourceAccountKeys.map((key) => key.slice(-4)),
-    })
-    await setDoc(doc(db, 'users', user.uid, 'importBatches', batchId), {
-      batchId,
-      fileHash: secondHash,
-      status: 'partial',
-      count: 1,
-      duplicateCount: 0,
-      suspectedCount: 0,
-      skippedCount: 0,
-      createdAt: '2026-12-01',
-      schemaVersion: 1,
-    })
-    await setDoc(doc(db, 'users', user.uid, 'transactions', firstId), {
-      ...originalTx,
-      txId: firstId,
-      batchIds: [batchId],
-    })
-    const freshPreview = parseWorkbook(resumedWorkbook, secondHash, emptyLedger())
-    expect(freshPreview.accounts[0].accountId).not.toBe(originalAccount.accountId)
-    expect(await commitCloudImport(user.uid, freshPreview)).toBe(1)
-    const resumed = (await loadCloud(user.uid)).transactions.filter((tx) => tx.batchIds.includes(batchId))
-    expect(resumed).toHaveLength(2)
-    expect(resumed.every((tx) => tx.accountId === originalAccount.accountId)).toBe(true)
-    await logoutCloud()
-    await expect(loadCloud(user.uid)).rejects.toThrow()
-  } finally {
+// Emulator only. The production pinned UID is mapped to a generated emulator UID;
+// production rules are never deployed/edited by this fixture.
+test('v3 源行补录/重复、退款竞争与可恢复批次撤销（虚构数据）',async()=>{
+  vi.stubGlobal('navigator',{onLine:true})
+  const rules=readFileSync('firestore.rules','utf8')
+  let env=await initializeTestEnvironment({projectId:'demo-pfa',firestore:{host:'127.0.0.1',port:8080,rules}})
+  try{
+    const user=(await createUserWithEmailAndPassword(initFirebase().auth,`test-${Date.now()}@example.invalid`,'local-emulator-password')).user
+    const pinned=/request.auth.uid == '([^']+)'/.exec(rules)![1]!
     await env.cleanup()
-    vi.unstubAllGlobals()
-  }
+    env=await initializeTestEnvironment({projectId:'demo-pfa',firestore:{host:'127.0.0.1',port:8080,rules:rules.replaceAll(pinned,user.uid)}})
+    const records:StandardRecord[]=['-100','30','80','-100'].map((amount,index)=>({sourceId:`page1-row${index}`,sourceRow:index+2,original:{},values:Object.fromEntries(STANDARD_HEADERS.map(header=>[header,({'记账日期':index===0||index===3?'2026-11-30':'2026-12-02','交易时间':'12:00:00','所属银行':'虚构银行','账户标识':'SYNTHETIC-A','币种':'CNY','交易金额':amount,'交易摘要':index===0||index===3?'虚构消费':'虚构退款','对手信息':'虚构花园商店','交易参考号':`SYNTHETIC-${index}`} as Record<string,string>)[header]??'']))}))
+    const prepare=async(hash:string)=>{const ledger=await loadCloud(user.uid);return {ledger,preview:await attachAccountDigests(buildImportPreview(records,hash,ledger),ledger)}}
+    const seed=emptyLedger(),first=await attachAccountDigests(buildImportPreview(records,'a'.repeat(64),seed),seed)
+    first.rows.slice(1).forEach(row=>{row.decision='skip'})
+    expect(await commitCloudImport(user.uid,first,seed)).toBe(1)
+    const second=await prepare('a'.repeat(64))
+    expect(await commitCloudImport(user.uid,second.preview,second.ledger)).toBe(3)
+    const repeat=await prepare('a'.repeat(64))
+    expect(await commitCloudImport(user.uid,repeat.preview,repeat.ledger)).toBe(0)
+    const ledger=await loadCloud(user.uid)
+    expect(ledger.transactions).toHaveLength(4)
+    const find=(value:string,row?:number)=>ledger.transactions.find(tx=>tx.amount.minor===value&&(row===undefined||tx.sourceRow===row))!.txId
+    const purchase=find('-10000',2),other=find('-10000',5),r30=find('3000'),r80=find('8000')
+    const amounts=await Promise.all([
+      saveRefundChanges(user.uid,[{refundTxId:r30,purchaseTxId:purchase,status:'confirmed',evidence:'虚构设备甲核对'}]),
+      saveRefundChanges(user.uid,[{refundTxId:r80,purchaseTxId:purchase,status:'confirmed',evidence:'虚构设备乙核对'}]),
+    ])
+    expect(amounts.reduce((sum,result)=>sum+result.applied.length,0)).toBe(1)
+    expect(buildRefundIndex(await loadCloud(user.uid)).valid).toHaveLength(1)
+    const current=buildRefundIndex(await loadCloud(user.uid)).valid[0]!
+    await saveRefundChanges(user.uid,[{refundTxId:current.refundTxId,purchaseTxId:purchase,status:'revoked',evidence:'虚构撤销核对'}])
+    const occupancy=await Promise.all([
+      saveRefundChanges(user.uid,[{refundTxId:r30,purchaseTxId:purchase,status:'confirmed',evidence:'虚构设备甲占用'}]),
+      saveRefundChanges(user.uid,[{refundTxId:r30,purchaseTxId:other,status:'confirmed',evidence:'虚构设备乙占用'}]),
+    ])
+    expect(occupancy.reduce((sum,result)=>sum+result.applied.length,0)).toBe(1)
+    const index=buildRefundIndex(await loadCloud(user.uid));expect(index.valid).toHaveLength(1)
+    // An overlapping source keeps all original facts, manual annotations and refunds.
+    const overlap=await prepare('b'.repeat(64));expect(await commitCloudImport(user.uid,overlap.preview,overlap.ledger)).toBe(0)
+    const removeId=await importBatchId(second.preview)
+    await removeCloudBatch(user.uid,removeId);await removeCloudBatch(user.uid,removeId)
+    expect((await loadCloud(user.uid)).transactions).toHaveLength(4)
+    expect((await getDoc(doc(initFirebase().db,'users',user.uid,'importBatches',removeId))).data()!.status).toBe('failed')
+    expect((await getDocs(collection(initFirebase().db,'users',user.uid,'refundAllocations'))).size).toBeGreaterThan(0)
+    await logoutCloud();await expect(loadCloud(user.uid)).rejects.toThrow()
+  }finally{await env.cleanup();vi.unstubAllGlobals()}
 })

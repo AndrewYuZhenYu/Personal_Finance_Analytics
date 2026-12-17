@@ -111,6 +111,12 @@ function resetZoom() {
   instance?.dispatchAction({ type: 'dataZoom', start: 0, end: 100 })
   render()
 }
+function selectSeries(index:number,name:string){
+  const row=data.value.rows[index];if(!row)return
+  const series=data.value.option?.series
+  const item=(Array.isArray(series)?series:series?[series]:[]).find(item=>item.name===name)
+  emit('point',{chartId:props.id,statKey:row.statKey??row.label,label:row.label,seriesId:String(item?.id??row.key??''),seriesName:name,key:row.key,dataIndex:index,value:row.series?.[name]??undefined})
+}
 function captureZoom() {
   const current=instance?.getOption() as {dataZoom?:{xAxisIndex?:unknown;yAxisIndex?:unknown;start?:number;end?:number}[]}|undefined
   for(const zoom of current?.dataZoom??[]){const value={start:zoom.start??0,end:zoom.end??100};if(zoom.xAxisIndex!=null)zoomState.x=value;if(zoom.yAxisIndex!=null)zoomState.y=value}
@@ -137,7 +143,8 @@ function render() {
       const datum = p.data as { id?: string } | undefined
       const value = Array.isArray(p.value) ? p.value : null
       const label = props.id === 'C24' && value ? `${value[1]}-${value[0]}` : String(p.name || (value ? value[0] : ''))
-      emit('point', { chartId: props.id, statKey:data.value.rows[p.dataIndex]?.statKey, label, seriesName: p.seriesName, seriesId: String((p as unknown as { seriesId?: string }).seriesId ?? ''), dataIndex: p.dataIndex, key: datum?.id ?? data.value.rows[p.dataIndex]?.key, value: typeof p.value === 'number' ? p.value : value ? Number(value.at(-1)) : undefined })
+      const row=data.value.rows.find(row=>row.label===label)??data.value.rows[p.dataIndex]
+      emit('point', { chartId: props.id, statKey:row?.statKey??label, label, seriesName: p.seriesName, seriesId: String((p as unknown as { seriesId?: string }).seriesId ?? ''), dataIndex: p.dataIndex, key: datum?.id ?? row?.key, value: typeof p.value === 'number' ? p.value : value ? Number(value.at(-1)) : undefined })
     })
   }
   const option = interactiveOption(data.value.option)
@@ -286,7 +293,7 @@ function exportCsv() {
           >
             <td>{{ row.label }}</td>
             <td v-if="!seriesColumns.length">{{ row.value.toLocaleString('zh-CN', { maximumFractionDigits: 2 }) }}</td>
-            <td v-for="name in seriesColumns" :key="name">{{ row.series?.[name] ?? '—' }}</td><td>{{ row.extra }}</td>
+            <td v-for="name in seriesColumns" :key="name" @click.stop="selectSeries(index,name)">{{ row.series?.[name] ?? '—' }}</td><td>{{ row.extra }}</td>
           </tr>
         </tbody>
       </table>

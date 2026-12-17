@@ -12,7 +12,7 @@ let env: RulesTestEnvironment
 beforeAll(async () => {
   env = await initializeTestEnvironment({
     projectId: 'demo-pfa',
-    firestore: { host: '127.0.0.1', port: 8080, rules: readFileSync('firestore.rules', 'utf8') },
+    firestore: { host: '127.0.0.1', port: 8080, rules: (()=>{const rules=readFileSync('firestore.rules','utf8');return rules.replaceAll(/request.auth.uid == '([^']+)'/.exec(rules)![1]!, 'user-a')})() },
   })
   await env.withSecurityRulesDisabled(async (context) => {
     const db = context.firestore()
@@ -84,18 +84,18 @@ describe('Firestore 私有账本规则', () => {
     await assertFails(setDoc(doc(db, 'users', 'user-a', 'accounts', 'account-a'), account))
   })
   it('授权用户只能访问自己且拒绝未在允许名单的 UID', async () => {
-    const a = env.authenticatedContext('user-a').firestore()
+    const a = env.authenticatedContext('user-a',{firebase:{sign_in_provider:'password'}}).firestore()
     await assertSucceeds(setDoc(doc(a, 'users', 'user-a', 'accounts', 'account-a'), account))
     await assertSucceeds(getDoc(doc(a, 'users', 'user-a', 'accounts', 'account-a')))
     await assertFails(getDoc(doc(a, 'users', 'user-b', 'accounts', 'account-a')))
     await assertFails(setDoc(doc(a, 'users', 'user-b', 'accounts', 'account-a'), account))
-    const other = env.authenticatedContext('outsider').firestore()
+    const other = env.authenticatedContext('outsider',{firebase:{sign_in_provider:'password'}}).firestore()
     await assertFails(setDoc(doc(other, 'users', 'outsider', 'accounts', 'account-a'), account))
-    const blocked = env.authenticatedContext('blocked').firestore()
+    const blocked = env.authenticatedContext('blocked',{firebase:{sign_in_provider:'password'}}).firestore()
     await assertFails(setDoc(doc(blocked, 'users', 'blocked', 'accounts', 'account-a'), account))
   })
   it('拒绝非法字段、金额、日期及修改原始交易', async () => {
-    const db = env.authenticatedContext('user-a').firestore()
+    const db = env.authenticatedContext('user-a',{firebase:{sign_in_provider:'password'}}).firestore()
     await assertFails(
       setDoc(doc(db, 'users', 'user-a', 'accounts', 'invalid'), {
         ...account,
@@ -153,7 +153,7 @@ describe('Firestore 私有账本规则', () => {
     )
   })
   it('分类更新须逐版递增', async () => {
-    const db = env.authenticatedContext('user-a').firestore()
+    const db = env.authenticatedContext('user-a',{firebase:{sign_in_provider:'password'}}).firestore()
     await assertSucceeds(setDoc(doc(db, 'users', 'user-a', 'annotations', 'tx-a'), annotation))
     await assertFails(updateDoc(doc(db, 'users', 'user-a', 'annotations', 'tx-a'), { revision: 1 }))
     await assertSucceeds(

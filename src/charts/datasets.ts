@@ -885,6 +885,7 @@ export function chartDataset(id: string, analytics: Analytics, ledger: Ledger, f
     if (index < 0) continue
     row.series = Object.fromEntries(series.map(item => { const value = item.data?.[index]; return [item.name!, typeof value === 'number' ? value : null] }))
   }
+  for(const row of result.rows)row.statKey??=row.label
   return result
 }
 export function chartTransactions(selection: ChartSelection, analytics: Analytics, ledger: Ledger): Analytics['rows'] {

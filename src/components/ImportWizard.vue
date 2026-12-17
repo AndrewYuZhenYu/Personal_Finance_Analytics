@@ -62,6 +62,7 @@ const counts = computed(() => ({
 const unresolved = computed(
   () => preview.value?.rows.some((r) => r.status === 'suspected' && r.decision === 'pending') ?? false,
 )
+const statusAmounts=computed(()=>{const totals=new Map<string,{count:number;inflow:Decimal;outflow:Decimal}>();for(const row of preview.value?.rows??[]){if(!row.tx)continue;const status=row.status==='error'?'错误':row.status==='duplicate'?'重复':row.decision==='skip'?'跳过':row.decision==='pending'?'待决定':'选中新入库',key=`${status} · ${row.tx.currency}`,value=moneyDecimal(row.tx.amount),sum=totals.get(key)??{count:0,inflow:new Decimal(0),outflow:new Decimal(0)};sum.count++;if(value.gt(0))sum.inflow=sum.inflow.plus(value);else if(value.lt(0))sum.outflow=sum.outflow.plus(value.abs());totals.set(key,sum)}return [...totals].map(([label,value])=>({label,...value}))})
 const summaryScope=ref<'source'|'selected'>('selected')
 const summary = computed(() => {
   const map = new Map<
@@ -291,7 +292,7 @@ async function commit() {
     }) : 0
     const actual=kept?store.lastImportResult:null
     const duplicates=actual?.duplicate??counts.value.duplicate
-    message.value = `成功导入 ${count} 笔；重复 ${duplicates} 笔；错误 ${counts.value.error} 行；跳过 ${preview.value.rows.filter(row=>row.decision === 'skip' && row.status !== 'duplicate').length} 行。`
+    message.value = `${actual?.message??''}。成功导入 ${count} 笔；重复 ${duplicates} 笔；错误 ${counts.value.error} 行；跳过 ${preview.value.rows.filter(row=>row.decision === 'skip' && row.status !== 'duplicate').length} 行。`
     reportFile(count ? '成功' : '重复/无新增',count,duplicates)
     step.value = 3
     settle(actual??{status:'success',added:count,duplicate:duplicates,skipped:preview.value.rows.filter(row=>row.decision==='skip'&&row.status!=='duplicate').length,error:counts.value.error,message:message.value})
@@ -376,7 +377,7 @@ async function commit() {
             </div>
           </details>
         </div>
-        <label>金额预览口径<select v-model="summaryScope"><option value="selected">选中新入库（疑似保留仍待提交去重）</option><option value="source">源文件全部可解析行（含重复/跳过）</option></select></label><p>新增 {{ counts.new }} · 重复 {{ counts.duplicate }} · 疑似 {{ counts.suspected }} · 错误 {{ counts.error }}；最终以入库结果为准。</p><div class="account-summary">
+        <div class="notice"><p v-for="total in statusAmounts" :key="total.label">{{ total.label }}：{{ total.count }}笔 · 入{{ store.ledger.settings.privacy?'••••':total.inflow.toFixed(2) }} · 出{{ store.ledger.settings.privacy?'••••':total.outflow.toFixed(2) }}</p><p>无法解析的错误行无可靠金额，仅计错误行数。</p></div><label>金额预览口径<select v-model="summaryScope"><option value="selected">选中新入库（疑似保留仍待提交去重）</option><option value="source">源文件全部可解析行（含重复/跳过）</option></select></label><p>新增 {{ counts.new }} · 重复 {{ counts.duplicate }} · 疑似 {{ counts.suspected }} · 错误 {{ counts.error }}；最终以入库结果为准。</p><div class="account-summary">
           <div v-for="item in summary" :key="item.key" class="summary-item">
             <strong>{{ item.key }}</strong><span>{{ item.count }} 笔 · {{ item.min }} → {{ item.max }}</span
             ><span

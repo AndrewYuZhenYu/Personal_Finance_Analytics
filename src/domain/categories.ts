@@ -57,15 +57,17 @@ export function classifyMany(transactions: Transaction[], accounts: Account[], r
   const valid = new Set(dictionary.filter(c => c.kind === 'expense' && !c.archived).map(c => c.categoryId))
   const userRules = rules.filter(rule => rule.enabled && rule.categoryId && valid.has(rule.categoryId))
     .sort((a, b) => b.priority - a.priority || a.ruleId.localeCompare(b.ruleId))
+  const targets=new Map(userRules.map(rule=>[rule.ruleId,(rule.field==='merchantKey'?normalizeMerchantRule(rule.value)??'':rule.value.trim()).toLowerCase()]))
   // Each transaction is classified independently; vendor pairing never controls eligibility.
   return transactions.map(tx => {
     const annotation = byId.get(tx.txId)
     const facts = deriveTransactionFacts(tx, ownerName, annotation)
     const result: Classification = classifyBatch([toInput(tx, accounts)], { merchantRules: [] })[0]
     const eligible = facts.included && facts.direction === 'outflow'
-    const rule = eligible ? userRules.find(rule => matchesExpenseRule(tx, rule, accounts, ownerName, annotation)) : undefined
+    const matches=(rule:Rule)=>{const value=(rule.field==='merchantKey'?result.merchantKey??'':tx[rule.field]).trim().toLowerCase(),target=targets.get(rule.ruleId)??'';return !!target&&(rule.operator==='exact'?value===target:value.includes(target))}
+    const rule = eligible ? userRules.find(matches) : undefined
     const categoryId = eligible ? rule?.categoryId ?? (result.category && valid.has(result.category) && expenseIds.has(result.category) ? result.category : null) : null
-    const conflict = !!rule && userRules.some(other => other.ruleId !== rule.ruleId && other.priority === rule.priority && other.categoryId !== rule.categoryId && matchesExpenseRule(tx, other, accounts, ownerName, annotation))
+    const conflict = !!rule && userRules.some(other => other.ruleId !== rule.ruleId && other.priority === rule.priority && other.categoryId !== rule.categoryId && matches(other))
     return {
       txId: tx.txId, nature: facts.ownTransfer ? 'internal_transfer' : facts.direction === 'inflow' ? 'income' : facts.direction === 'outflow' ? 'expense' : 'adjustment',
       categoryId: conflict ? null : categoryId, userNote: '', tags: [], classificationStatus: conflict ? 'conflict' : categoryId ? 'rule' : 'pending',

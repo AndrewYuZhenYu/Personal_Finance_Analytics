@@ -278,6 +278,7 @@ export async function commitCloudImport(
       })
     return prior.exists()
   })
+  const resumedIds=new Map<number,string>()
   if (resumed) {
     const partial = await getDocs(
       query(root(uid, 'transactions'), where('batchIds', 'array-contains', batchId)),
@@ -290,6 +291,7 @@ export async function commitCloudImport(
       const current = (previous.batchIds[0] !== batchId ? preview.rows.find(row => row.tx?.fingerprint === previous.fingerprint) : (rowsById.get(previous.txId)??rowsBySource.get(previous.sourceRow)))
       if (!current?.tx || (current.decision !== 'keep' && current.status !== 'duplicate')) throw new Error('中断批次中已写入的源行不在本次选择中，请恢复原选择')
       if (context.accounts.some(a => a.accountId === current.tx!.accountId) && current.tx.accountId !== previous.accountId) throw new Error('重试账户映射与已提交记录不同，请恢复原映射')
+      if(previous.batchIds[0]===batchId)resumedIds.set(current.sourceRow,previous.txId)
       const oldId = accountIds.get(current.tx.accountId)
       if (oldId && oldId !== previous.accountId)
         throw new Error('中断批次的账户映射存在冲突，请先检查云端数据')
@@ -333,7 +335,7 @@ export async function commitCloudImport(
     const tx = row.tx!
     const strong = Boolean(tx.reference || (tx.transactionTime && tx.balance))
     const key = strong ? await sha256(new TextEncoder().encode(`${tx.fingerprint}:${occurrences[index]}`).buffer) : null
-    const txId=await sourceTransactionId(preview,row)
+    const txId=resumedIds.get(row.sourceRow)??await sourceTransactionId(preview,row)
     const known = row.status === 'duplicate' ? context.transactions.filter(existing => existing.fingerprint === tx.fingerprint).sort((a,b)=>a.sourceRow-b.sourceRow || a.txId.localeCompare(b.txId))[occurrences[index]! - 1] : undefined
     return { tx, txId, knownRef: known ? doc(db,'users',uid,'transactions',known.txId) : null, identityRef: key ? doc(db, 'users', uid, 'fingerprints', key) : null, txRef: doc(db, 'users', uid, 'transactions', txId), annotation: { ...predictions[index], txId }, safe: cleanTx({ ...tx, txId, batchIds: [batchId] }) }
   }))
