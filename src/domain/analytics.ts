@@ -18,6 +18,9 @@ export type Bucket = {
   net: Decimal
   count: number
   expenseCount: number
+  excludedCount: number
+  excludedInflow: Decimal
+  excludedOutflow: Decimal
   covered: boolean
 }
 const zero = () => new Decimal(0)
@@ -31,6 +34,9 @@ const bucket = (key: string): Bucket => ({
   net: zero(),
   count: 0,
   expenseCount: 0,
+  excludedCount: 0,
+  excludedInflow: zero(),
+  excludedOutflow: zero(),
   covered: false,
 })
 export function selected(ledger: Ledger, filter: DateFilter, local = false): Joined[] {
@@ -44,9 +50,12 @@ export function selected(ledger: Ledger, filter: DateFilter, local = false): Joi
       if (filter.currency && tx.currency !== filter.currency) return false
       if (filter.accountIds.length && !filter.accountIds.includes(tx.accountId)) return false
       if (!local) return true
-      const facts = deriveTransactionFacts(tx, ledger.settings.ownerName)
+      const facts = deriveTransactionFacts(tx, ledger.settings.ownerName, a)
+      if (filter.cashflow === 'included' && !facts.included) return false
+      if (filter.cashflow === 'excluded' && !facts.excluded) return false
+      if (filter.cashflow === 'manual' && !facts.manuallyExcluded) return false
       if (filter.direction && (filter.direction === 'own' ? !facts.ownTransfer : facts.ownTransfer || facts.direction !== filter.direction)) return false
-      const effectiveCategory = facts.ownTransfer ? '__own_transfer__' : facts.direction === 'outflow' ? effectiveExpenseCategory(tx,a,ledger.categories,ledger.settings.ownerName) : ledger.categories.find(category=>category.categoryId === a?.categoryId && category.kind === 'income')?.categoryId ?? ''
+      const effectiveCategory = facts.excluded ? '__excluded__' : facts.direction === 'outflow' ? effectiveExpenseCategory(tx,a,ledger.categories,ledger.settings.ownerName) : ledger.categories.find(category=>category.categoryId === a?.categoryId && category.kind === 'income')?.categoryId ?? ''
       if (
         filter.categoryId &&
         effectiveCategory !== filter.categoryId &&
@@ -82,7 +91,10 @@ function isCovered(date: string, coverage: Coverage[], accountIds: string[], cur
 export function aggregate(ledger: Ledger, filter: DateFilter) {
   const rows = selected(ledger, filter)
   const transfers = internalTransferIds(ledger)
-  const flowRows = rows.filter(({ tx }) => deriveTransactionFacts(tx, ledger.settings.ownerName).included)
+  const flowRows = rows.filter(({ tx, annotation }) => deriveTransactionFacts(tx, ledger.settings.ownerName, annotation).included)
+  const excludedRows = rows.filter(({tx,annotation})=>deriveTransactionFacts(tx,ledger.settings.ownerName,annotation).excluded)
+  const excludedInflow = excludedRows.reduce((sum,{tx})=>moneyDecimal(tx.amount).gt(0) ? sum.plus(moneyDecimal(tx.amount)) : sum,zero())
+  const excludedOutflow = excludedRows.reduce((sum,{tx})=>moneyDecimal(tx.amount).lt(0) ? sum.plus(moneyDecimal(tx.amount).abs()) : sum,zero())
   const expenseRows = flowRows.filter(({ tx }) => moneyDecimal(tx.amount).lt(0))
   const incomeRows = flowRows.filter(({ tx }) => moneyDecimal(tx.amount).gt(0))
   const daily = new Map<string, Bucket>(),
@@ -134,7 +146,11 @@ export function aggregate(ledger: Ledger, filter: DateFilter) {
       return b
     })
     for (const b of buckets) b.count++
-    if (!deriveTransactionFacts(tx, ledger.settings.ownerName).included) continue
+    const facts = deriveTransactionFacts(tx,ledger.settings.ownerName,annotation)
+    if (!facts.included) {
+      if (facts.excluded) for (const b of buckets) { b.excludedCount++; if (amount.gt(0)) b.excludedInflow = b.excludedInflow.plus(amount); else if (amount.lt(0)) b.excludedOutflow = b.excludedOutflow.plus(abs) }
+      continue
+    }
     const account = accounts.get(tx.accountId)
     const bankKey = account?.bankName ?? '未知银行'
     for (const [key, map] of [
@@ -271,9 +287,13 @@ export function aggregate(ledger: Ledger, filter: DateFilter) {
   return {
     rows,
     flowRows,
+    excludedRows,
+    excludedCashflowCount: excludedRows.length,
+    excludedInflow,
+    excludedOutflow,
     expenseRows,
     incomeRows,
-    ownTransfers: summarizeOwnTransfers(rows.map(row=>row.tx),ledger.settings.ownerName),
+    ownTransfers: summarizeOwnTransfers(rows.map(row=>row.tx),ledger.settings.ownerName,'',ledger.annotations),
     excludedTransferCount: transfers.size ? rows.filter(({ tx }) => transfers.has(tx.txId)).length : 0,
     inflow,
     outflow,

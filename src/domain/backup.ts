@@ -92,6 +92,10 @@ export function validateBackup(input: unknown): Ledger {
   for (const annotation of ledger.annotations) {
     if (typeof annotation.userNote !== 'string' || !Array.isArray(annotation.tags) || annotation.tags.some(tag=>typeof tag !== 'string') || typeof annotation.manualLocked !== 'boolean') throw new Error('分类备注、标签或锁定状态结构无效')
     if (!['manual','rule','pending','conflict'].includes(annotation.classificationStatus)) throw new Error('分类状态无效')
+    if (annotation.cashflowTreatment !== undefined && !['auto','exclude','include'].includes(annotation.cashflowTreatment)) throw new Error('收支统计处理标记无效')
+    if (annotation.cashflowReason != null && !['own_transfer','asset_adjustment','other'].includes(annotation.cashflowReason)) throw new Error('剔除原因无效')
+    if (annotation.cashflowTreatment === 'exclude' && !annotation.cashflowReason) throw new Error('剔除记录缺少原因')
+    if (annotation.cashflowNote !== undefined && (typeof annotation.cashflowNote !== 'string' || annotation.cashflowNote.length > 300)) throw new Error('剔除说明无效')
   }
   for (const category of ledger.categories) if (typeof category.name !== 'string' || !category.name.trim() || !['expense','income'].includes(category.kind) || typeof category.archived !== 'boolean' || !Number.isInteger(category.order)) throw new Error('类别属性无效')
   for (const rule of ledger.rules) if (!['merchantKey','summary','counterpartyName','channel'].includes(rule.field) || !['exact','includes'].includes(rule.operator) || typeof rule.value !== 'string' || typeof rule.enabled !== 'boolean' || !Number.isInteger(rule.version) || !Number.isInteger(rule.priority) || rule.priority < 0 || rule.priority > 100) throw new Error('规则属性或版本无效')

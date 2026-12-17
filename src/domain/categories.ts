@@ -43,26 +43,28 @@ export function merchantKeyFor(tx: Transaction, accounts: Account[]): string | n
 export function normalizeMerchantRule(value: string): string | null {
   return merchantIdentity({ counterparty: value }).merchantKey
 }
-export function matchesExpenseRule(tx: Transaction, rule: Pick<Rule, 'field' | 'operator' | 'value'>, accounts: Account[], ownerName = ''): boolean {
-  const facts = deriveTransactionFacts(tx, ownerName)
+export function matchesExpenseRule(tx: Transaction, rule: Pick<Rule, 'field' | 'operator' | 'value'>, accounts: Account[], ownerName = '', annotation?: Annotation): boolean {
+  const facts = deriveTransactionFacts(tx, ownerName, annotation)
   if (!facts.included || facts.direction !== 'outflow' || !rule.value.trim()) return false
   const text = rule.field === 'merchantKey' ? merchantKeyFor(tx, accounts) ?? '' : tx[rule.field]
   const target = rule.field === 'merchantKey' ? normalizeMerchantRule(rule.value) ?? '' : rule.value.trim()
   if (!target) return false
   return rule.operator === 'exact' ? text.trim().toLowerCase() === target.toLowerCase() : text.toLowerCase().includes(target.toLowerCase())
 }
-export function classifyMany(transactions: Transaction[], accounts: Account[], rules: Rule[], dictionary = defaultCategories(), ownerName = ''): Annotation[] {
+export function classifyMany(transactions: Transaction[], accounts: Account[], rules: Rule[], dictionary = defaultCategories(), ownerName = '', annotations: Annotation[] = []): Annotation[] {
+  const byId = new Map(annotations.map(a=>[a.txId,a]))
   const valid = new Set(dictionary.filter(c => c.kind === 'expense' && !c.archived).map(c => c.categoryId))
   const userRules = rules.filter(rule => rule.enabled && rule.categoryId && valid.has(rule.categoryId))
     .sort((a, b) => b.priority - a.priority || a.ruleId.localeCompare(b.ruleId))
   // Each transaction is classified independently; vendor pairing never controls eligibility.
   return transactions.map(tx => {
-    const facts = deriveTransactionFacts(tx, ownerName)
+    const annotation = byId.get(tx.txId)
+    const facts = deriveTransactionFacts(tx, ownerName, annotation)
     const result: Classification = classifyBatch([toInput(tx, accounts)], { merchantRules: [] })[0]
     const eligible = facts.included && facts.direction === 'outflow'
-    const rule = eligible ? userRules.find(rule => matchesExpenseRule(tx, rule, accounts, ownerName)) : undefined
+    const rule = eligible ? userRules.find(rule => matchesExpenseRule(tx, rule, accounts, ownerName, annotation)) : undefined
     const categoryId = eligible ? rule?.categoryId ?? (result.category && valid.has(result.category) && expenseIds.has(result.category) ? result.category : null) : null
-    const conflict = !!rule && userRules.some(other => other.ruleId !== rule.ruleId && other.priority === rule.priority && other.categoryId !== rule.categoryId && matchesExpenseRule(tx, other, accounts, ownerName))
+    const conflict = !!rule && userRules.some(other => other.ruleId !== rule.ruleId && other.priority === rule.priority && other.categoryId !== rule.categoryId && matchesExpenseRule(tx, other, accounts, ownerName, annotation))
     return {
       txId: tx.txId, nature: facts.ownTransfer ? 'internal_transfer' : facts.direction === 'inflow' ? 'income' : facts.direction === 'outflow' ? 'expense' : 'adjustment',
       categoryId: conflict ? null : categoryId, userNote: '', tags: [], classificationStatus: conflict ? 'conflict' : categoryId ? 'rule' : 'pending',
@@ -96,12 +98,12 @@ export function prepareUserRule(input: Omit<Rule,'ruleId'|'version'|'createdAt'|
   return { ...input, nature:'expense', value, operator, ruleId:previous?.ruleId ?? newId, version:(previous?.version ?? 0)+1, createdAt:previous?.createdAt ?? now, updatedAt:now }
 }
 export function planRuleChanges(ledger: Ledger, rules = ledger.rules): {next:Annotation; expectedRevision:number}[] {
-  const predictions = classifyMany(ledger.transactions,ledger.accounts,rules,ledger.categories,ledger.settings.ownerName)
+  const predictions = classifyMany(ledger.transactions,ledger.accounts,rules,ledger.categories,ledger.settings.ownerName,ledger.annotations)
   const annotations = new Map(ledger.annotations.map(a=>[a.txId,a]))
   return ledger.transactions.flatMap((tx,index)=>{
-    const old = annotations.get(tx.txId), facts = deriveTransactionFacts(tx,ledger.settings.ownerName)
+    const old = annotations.get(tx.txId), facts = deriveTransactionFacts(tx,ledger.settings.ownerName,old)
     if (old?.manualLocked || !facts.included || facts.direction !== 'outflow') return []
-    const next: Annotation = {...predictions[index]!,userNote:old?.userNote ?? '',tags:old?.tags ?? [],revision:(old?.revision ?? 0)+1}
+    const next: Annotation = {...old,...predictions[index]!,userNote:old?.userNote ?? '',tags:old?.tags ?? [],revision:(old?.revision ?? 0)+1}
     if (old && Object.keys(next).filter(key=>!['updatedAt','revision'].includes(key)).every(key=>JSON.stringify(old[key as keyof Annotation]) === JSON.stringify(next[key as keyof Annotation]))) return []
     return [{next,expectedRevision:old?.revision ?? 0}]
   })

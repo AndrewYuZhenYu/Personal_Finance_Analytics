@@ -73,8 +73,9 @@ export function transferCandidates(ledger: Ledger): TransferCandidate[] {
   return out.sort((a, b) => b.score - a.score)
 }
 export function internalTransferIds(ledger: Ledger): Set<string> {
+  const annotations = new Map(ledger.annotations.map(a=>[a.txId,a]))
   return new Set(ledger.transactions
-    .filter(tx => deriveTransactionFacts(tx, ledger.settings.ownerName).ownTransfer)
+    .filter(tx => deriveTransactionFacts(tx, ledger.settings.ownerName, annotations.get(tx.txId)).ownTransfer)
     .map(tx => tx.txId))
 }
 export function refundCandidates(ledger: Ledger): RefundCandidate[] {

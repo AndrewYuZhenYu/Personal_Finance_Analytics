@@ -54,7 +54,12 @@ export type Transaction = {
   createdAt: string
   quality: string[]
 }
+export type CashflowTreatment = 'auto' | 'exclude' | 'include'
+export type CashflowExclusionReason = 'own_transfer' | 'asset_adjustment' | 'other'
 export type Annotation = {
+  cashflowTreatment?: CashflowTreatment
+  cashflowReason?: CashflowExclusionReason | null
+  cashflowNote?: string
   txId: string
   nature: Nature
   categoryId: string | null
@@ -155,6 +160,7 @@ export type Ledger = {
   settings: Settings
 }
 export type DateFilter = {
+  cashflow?: '' | 'included' | 'excluded' | 'manual'
   direction?: '' | 'inflow' | 'outflow' | 'own' | 'zero'
   from: string
   to: string

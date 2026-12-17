@@ -9,6 +9,8 @@ import { aggregate } from '../domain/analytics'
 import {
   SCHEMA_VERSION,
   type Annotation,
+  type CashflowTreatment,
+  type CashflowExclusionReason,
   type DateFilter,
   type Ledger,
   type Link,
@@ -325,8 +327,8 @@ export const useLedgerStore = defineStore('ledger', () => {
     const base = old ?? classifyMany([tx], ledger.value.accounts, ledger.value.rules, ledger.value.categories, ledger.value.settings.ownerName)[0]!
     const classifying = Object.hasOwn(patch, 'categoryId') && patch.categoryId !== base.categoryId
     if (classifying && patch.categoryId) validateExpenseCategory(patch.categoryId)
-    const facts = deriveTransactionFacts(tx, ledger.value.settings.ownerName)
-    if (classifying && (!facts.included || facts.direction !== 'outflow')) throw new Error('仅非本人负数交易可设置支出类别')
+    const facts = deriveTransactionFacts(tx, ledger.value.settings.ownerName, old)
+    if (classifying && (!facts.included || facts.direction !== 'outflow')) throw new Error('仅纳入收支统计的负数交易可设置支出类别；已剔除记录请先恢复纳入')
     const next: Annotation = {
       ...base, ...patch,
       nature: facts.ownTransfer ? 'internal_transfer' : facts.direction === 'inflow' ? 'income' : facts.direction === 'outflow' ? 'expense' : 'adjustment',
@@ -367,13 +369,32 @@ export const useLedgerStore = defineStore('ledger', () => {
       if (session === currentSession && !annotationTasks.size) { deferredAnnotations = null; if (mode.value === 'cloud') cloudStatus.value = lastCloudState === 'synced' ? '已同步' : lastCloudState === 'pending' ? '有待提交写入' : '离线缓存' }
     }
   }
+  async function setCashflowTreatment(ids: string[], treatment: CashflowTreatment, reason: CashflowExclusionReason = 'other', note = '') {
+    if (!['auto','exclude','include'].includes(treatment)) throw new Error('收支统计处理方式无效')
+    if (!['own_transfer','asset_adjustment','other'].includes(reason)) throw new Error('请选择剔除原因')
+    if (note.trim().length > 300) throw new Error('剔除说明不能超过300字')
+    if (busy.value || importing.value || ownerIdentitySaving.value) throw new Error('账本正在切换或入库，请完成后操作')
+    const selected = new Set(ids), existing = new Map(ledger.value.annotations.map(a=>[a.txId,a]))
+    const changes: { next:Annotation; expectedRevision:number }[] = [], skipped:string[] = []
+    for (const tx of ledger.value.transactions) {
+      if (!selected.delete(tx.txId)) continue
+      const old = existing.get(tx.txId), now = new Date().toISOString()
+      const base: Annotation = old ?? { txId:tx.txId,nature:moneyDecimal(tx.amount).gt(0) ? 'income' : moneyDecimal(tx.amount).lt(0) ? 'expense':'adjustment',categoryId:null,userNote:'',tags:[],classificationStatus:'pending',confidenceTier:'未确认',reason:'尚未分类',ruleId:null,ruleVersion:null,manualLocked:false,revision:0,updatedAt:now }
+      const cashflowReason = treatment === 'exclude' ? reason : null, cashflowNote = treatment === 'exclude' ? note.trim() : ''
+      if ((old?.cashflowTreatment ?? 'auto') === treatment && (old?.cashflowReason ?? null) === cashflowReason && (old?.cashflowNote ?? '') === cashflowNote) { skipped.push(tx.txId); continue }
+      changes.push({next:{...base,cashflowTreatment:treatment,cashflowReason,cashflowNote,revision:(old?.revision ?? 0)+1,updatedAt:now},expectedRevision:old?.revision ?? 0})
+    }
+    const result = changes.length ? await saveAnnotationChanges(changes) : {succeeded:[],conflicts:[],failed:[],errors:[]}
+    if (mode.value === 'cloud' && result.failed.length && result.errors.some(message=>/permission|insufficient|权限/i.test(message))) result.errors.push('云端安全规则尚未允许此统计标记；请发布本次firestore.rules后重试。失败记录的统计状态没有改变。')
+    return {...result,skipped:[...skipped,...selected]}
+  }
   async function applyCategoryBatch(ids: string[], categoryId: string) {
     validateExpenseCategory(categoryId)
     const annotations = new Map(ledger.value.annotations.map(a => [a.txId, a]))
     const targets = new Set(ids), changes: { next: Annotation; expectedRevision: number }[] = [], skipped: string[] = []
     for (const tx of ledger.value.transactions) {
       if (!targets.delete(tx.txId)) continue
-      const facts = deriveTransactionFacts(tx, ledger.value.settings.ownerName)
+      const facts = deriveTransactionFacts(tx, ledger.value.settings.ownerName, annotations.get(tx.txId))
       if (!facts.included || facts.direction !== 'outflow') { skipped.push(tx.txId); continue }
       const old = annotations.get(tx.txId)
       const base = old ?? classifyMany([tx], ledger.value.accounts, [], ledger.value.categories, ledger.value.settings.ownerName)[0]!
@@ -666,6 +687,7 @@ export const useLedgerStore = defineStore('ledger', () => {
     updateAnnotation,
     bulkClassify,
     applyCategoryBatch,
+    setCashflowTreatment,
     addRule,
     applyRules,
     confirmMerchantGroup,
