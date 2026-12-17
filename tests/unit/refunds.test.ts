@@ -3,14 +3,16 @@ import { emptyLedger } from '../../src/fixtures/demo'
 import { parseMoney, moneyDecimal } from '../../src/domain/money'
 import { aggregate } from '../../src/domain/analytics'
 import {
-  createRefundMatchCache,buildRefundCandidates,
+  createRefundMatchCache,
+  buildRefundCandidates,
   buildAnalysisRows,
   buildRefundIndex,
   getRefundState,
   makeRefundAllocation,
 } from '../../src/domain/refunds'
 import {
-  matchImportRows,transactionFingerprint,
+  matchImportRows,
+  transactionFingerprint,
   buildImportPreview,
   importBatchId,
   sourceTransactionId,
@@ -306,24 +308,35 @@ describe('v3 源行和补录计划', () => {
   })
 })
 
-describe('v3 增量索引与银行唯一号',()=>{
-  it('补原单重新考虑旧退款，竞争解除后恢复高可信，不复用被污染候选',()=>{
-    const ledger=refundFixture(),cache=createRefundMatchCache(),purchase=ledger.transactions.shift()!
-    const candidates=()=>buildRefundCandidates(ledger,buildRefundIndex(ledger),cache)
+describe('v3 增量索引与银行唯一号', () => {
+  it('补原单重新考虑旧退款，竞争解除后恢复高可信，不复用被污染候选', () => {
+    const ledger = refundFixture(),
+      cache = createRefundMatchCache(),
+      purchase = ledger.transactions.shift()!
+    const candidates = () => buildRefundCandidates(ledger, buildRefundIndex(ledger), cache)
     expect(candidates()[0]!.confidence).toBe('unmatched')
-    ledger.transactions.unshift(purchase);expect(candidates()[0]!.confidence).toBe('high')
-    ledger.transactions.push({...ledger.transactions[1]!,txId:'competing-refund'})
-    expect(candidates().every(candidate=>candidate.confidence==='ambiguous')).toBe(true)
-    ledger.transactions.pop();expect(candidates()[0]!.confidence).toBe('high')
-    expect(candidates()).toEqual(buildRefundCandidates(ledger,buildRefundIndex(ledger)))
+    ledger.transactions.unshift(purchase)
+    expect(candidates()[0]!.confidence).toBe('high')
+    ledger.transactions.push({ ...ledger.transactions[1]!, txId: 'competing-refund' })
+    expect(candidates().every((candidate) => candidate.confidence === 'ambiguous')).toBe(true)
+    ledger.transactions.pop()
+    expect(candidates()[0]!.confidence).toBe('high')
+    expect(candidates()).toEqual(buildRefundCandidates(ledger, buildRefundIndex(ledger)))
   })
-  it('明确唯一参考号可跨摘要匹配，但日期/金额冲突不认作重复',()=>{
-    const ledger=refundFixture();ledger.transactions=ledger.transactions.slice(0,1);const old=ledger.transactions[0]!
-    old.reference='SYNTHETIC-UNIQUE';old.fingerprint=transactionFingerprint(old)
-    const tx={...old,txId:'new-source',summary:'不同来源的消费文本'};tx.fingerprint=transactionFingerprint(tx)
-    const rows=[{sourceRow:2,tx,status:'new' as const,original:{},decision:'keep' as const}]
-    expect(matchImportRows(rows,ledger)[0]!.status).toBe('new')
-    const matched=matchImportRows(rows,ledger,true)[0]!;expect(matched.status).toBe('duplicate');expect(matched.matchedTxId).toBe(old.txId)
-    tx.amount=parseMoney('-101','CNY');expect(matchImportRows(rows,ledger,true)[0]!.status).toBe('suspected')
+  it('明确唯一参考号可跨摘要匹配，但日期/金额冲突不认作重复', () => {
+    const ledger = refundFixture()
+    ledger.transactions = ledger.transactions.slice(0, 1)
+    const old = ledger.transactions[0]!
+    old.reference = 'SYNTHETIC-UNIQUE'
+    old.fingerprint = transactionFingerprint(old)
+    const tx = { ...old, txId: 'new-source', summary: '不同来源的消费文本' }
+    tx.fingerprint = transactionFingerprint(tx)
+    const rows = [{ sourceRow: 2, tx, status: 'new' as const, original: {}, decision: 'keep' as const }]
+    expect(matchImportRows(rows, ledger)[0]!.status).toBe('new')
+    const matched = matchImportRows(rows, ledger, true)[0]!
+    expect(matched.status).toBe('duplicate')
+    expect(matched.matchedTxId).toBe(old.txId)
+    tx.amount = parseMoney('-101', 'CNY')
+    expect(matchImportRows(rows, ledger, true)[0]!.status).toBe('suspected')
   })
 })

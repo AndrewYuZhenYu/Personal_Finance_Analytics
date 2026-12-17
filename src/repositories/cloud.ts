@@ -1,4 +1,10 @@
-import { bankReferenceIdentity,sameReferenceFacts,importPlanHash, sourceTransactionId, type ImportResult } from '../domain/import'
+import {
+  bankReferenceIdentity,
+  sameReferenceFacts,
+  importPlanHash,
+  sourceTransactionId,
+  type ImportResult,
+} from '../domain/import'
 import { completeBatchIds } from '../domain/importVisibility'
 import { cloudTransactionError } from '../domain/cloudContract'
 import { metadataCache } from './metadataState'
@@ -312,12 +318,16 @@ export async function commitCloudImport(
   }
   const planHash = await importPlanHash(preview)
   let batchId = await importBatchId(preview)
-  const baseBatchId=batchId
-  let currentBatch = await getDoc(doc(db, 'users', uid, 'importBatches', batchId)),attempt=0
-  while(currentBatch.data()?.status==='failed'){batchId=`${baseBatchId}-r${++attempt}`;currentBatch=await getDoc(doc(db,'users',uid,'importBatches',batchId))}
+  const baseBatchId = batchId
+  let currentBatch = await getDoc(doc(db, 'users', uid, 'importBatches', batchId)),
+    attempt = 0
+  while (currentBatch.data()?.status === 'failed') {
+    batchId = `${baseBatchId}-r${++attempt}`
+    currentBatch = await getDoc(doc(db, 'users', uid, 'importBatches', batchId))
+  }
   if (!currentBatch.exists()) {
     const legacy = await getDoc(doc(db, 'users', uid, 'importBatches', `file-${preview.fileHash}`))
-    if (legacy.exists() && ['partial','revoking'].includes(legacy.data().status)) batchId = legacy.id
+    if (legacy.exists() && ['partial', 'revoking'].includes(legacy.data().status)) batchId = legacy.id
   }
   const batchRef = doc(db, 'users', uid, 'importBatches', batchId)
   const resumed = await runTransaction(db, async (transaction) => {
@@ -354,12 +364,18 @@ export async function commitCloudImport(
           .map(async (row) => [await sourceTransactionId(preview, row), row] as const),
       ),
     )
+    const previewByFingerprint = new Map(
+        preview.rows.filter((row) => row.tx).map((row) => [row.tx!.fingerprint, row]),
+      ),
+      previewByMatchedId = new Map(
+        preview.rows.filter((row) => row.matchedTxId).map((row) => [row.matchedTxId!, row]),
+      )
     const accountIds = new Map<string, string>()
     for (const snapshot of partial.docs) {
       const previous = snapshot.data() as Transaction
       const current =
         previous.batchIds[0] !== batchId
-          ? preview.rows.find((row) => row.matchedTxId===previous.txId || row.tx?.fingerprint === previous.fingerprint)
+          ? (previewByMatchedId.get(previous.txId) ?? previewByFingerprint.get(previous.fingerprint))
           : (rowsById.get(previous.txId) ?? rowsBySource.get(previous.sourceRow))
       if (!current?.tx || (current.decision !== 'keep' && current.status !== 'duplicate'))
         throw new Error('中断批次中已写入的源行不在本次选择中，请恢复原选择')
@@ -391,13 +407,20 @@ export async function commitCloudImport(
     preview.accounts = preview.accounts.filter((account) => !accountIds.has(account.accountId))
     for (const snapshot of partial.docs) {
       const previous = snapshot.data() as Transaction
-      const matchedRow = (
+      const matchedRow =
         previous.batchIds[0] !== batchId
-          ? preview.rows.find((row) => row.matchedTxId===previous.txId || row.tx?.fingerprint === previous.fingerprint)
+          ? (previewByMatchedId.get(previous.txId) ?? previewByFingerprint.get(previous.fingerprint))
           : (rowsById.get(previous.txId) ?? rowsBySource.get(previous.sourceRow))
+      const current = matchedRow?.tx
+      if (
+        !current ||
+        (current.fingerprint !== previous.fingerprint &&
+          !(
+            matchedRow?.uniqueReference &&
+            bankReferenceIdentity(current) === bankReferenceIdentity(previous) &&
+            sameReferenceFacts(current, previous)
+          ))
       )
-      const current=matchedRow?.tx
-      if (!current || (current.fingerprint !== previous.fingerprint && !(matchedRow?.uniqueReference&&bankReferenceIdentity(current)===bankReferenceIdentity(previous)&&sameReferenceFacts(current,previous))))
         throw new Error('旧中断批次与当前文件/映射不一致，已停止恢复')
     }
     await setDoc(batchRef, { planHash }, { merge: true })
@@ -445,25 +468,35 @@ export async function commitCloudImport(
     occurrenceCounts.set(row.tx!.fingerprint, count)
     return count
   })
+  const contextById = new Map(context.transactions.map((tx) => [tx.txId, tx])),
+    contextByFingerprint = new Map<string, Transaction[]>()
+  for (const tx of context.transactions) {
+    const list = contextByFingerprint.get(tx.fingerprint) ?? []
+    list.push(tx)
+    contextByFingerprint.set(tx.fingerprint, list)
+  }
+  for (const list of contextByFingerprint.values())
+    list.sort((a, b) => a.sourceRow - b.sourceRow || a.txId.localeCompare(b.txId))
   const plans = await Promise.all(
     rows.map(async (row, index) => {
       const tx = row.tx!
       const strong = Boolean(tx.reference || (tx.transactionTime && tx.balance))
       const key = strong
-        ? await sha256(new TextEncoder().encode(row.uniqueReference?bankReferenceIdentity(tx):`${tx.fingerprint}:${occurrences[index]}`).buffer)
+        ? await sha256(
+            new TextEncoder().encode(
+              row.uniqueReference ? bankReferenceIdentity(tx) : `${tx.fingerprint}:${occurrences[index]}`,
+            ).buffer,
+          )
         : null
       const txId = resumedIds.get(row.sourceRow) ?? (await sourceTransactionId(preview, row))
-      const known =
-        row.matchedTxId?context.transactions.find(tx=>tx.txId===row.matchedTxId):row.status === 'duplicate'
-          ? context.transactions
-              .filter((existing) => existing.fingerprint === tx.fingerprint)
-              .sort((a, b) => a.sourceRow - b.sourceRow || a.txId.localeCompare(b.txId))[
-              occurrences[index]! - 1
-            ]
+      const known = row.matchedTxId
+        ? contextById.get(row.matchedTxId)
+        : row.status === 'duplicate'
+          ? contextByFingerprint.get(tx.fingerprint)?.[occurrences[index]! - 1]
           : undefined
       return {
         tx,
-        uniqueReference:row.uniqueReference??false,
+        uniqueReference: row.uniqueReference ?? false,
         txId,
         knownRef: known ? doc(db, 'users', uid, 'transactions', known.txId) : null,
         identityRef: key ? doc(db, 'users', uid, 'fingerprints', key) : null,
@@ -498,7 +531,12 @@ export async function commitCloudImport(
               : await transaction.get(
                   doc(db, 'users', uid, 'transactions', String(state.prior!.data()!.txId)),
                 )
-            if(ownerTx.exists()&&state.plan.uniqueReference&&!sameReferenceFacts(state.plan.tx,ownerTx.data() as Transaction))throw new Error('唯一银行参考号的日期或金额冲突，请取消唯一模式并人工核对')
+            if (
+              ownerTx.exists() &&
+              state.plan.uniqueReference &&
+              !sameReferenceFacts(state.plan.tx, ownerTx.data() as Transaction)
+            )
+              throw new Error('唯一银行参考号的日期或金额冲突，请取消唯一模式并人工核对')
             const ownerBatchIds = (ownerTx.data()?.batchIds as string[] | undefined) ?? []
             const batches = await Promise.all(
               ownerBatchIds.map((id) => transaction.get(doc(db, 'users', uid, 'importBatches', id))),
@@ -710,7 +748,10 @@ export async function updateCloudAnnotations(
   }
   return result
 }
-export async function removeCloudBatch(uid: string, batchId: string): Promise<{removed:number;retained:number}> {
+export async function removeCloudBatch(
+  uid: string,
+  batchId: string,
+): Promise<{ removed: number; retained: number }> {
   const { db } = initFirebase(),
     batchRef = doc(db, 'users', uid, 'importBatches', batchId)
   await runTransaction(db, async (transaction) => {
@@ -719,17 +760,19 @@ export async function removeCloudBatch(uid: string, batchId: string): Promise<{r
     transaction.update(batchRef, { status: 'revoking' })
   })
   // An interrupted operation remains revoking and is safe to call again.
-  let removed=0,retained=0
+  let removed = 0,
+    retained = 0
   const records = await getDocsFromServer(
     query(root(uid, 'transactions'), where('batchIds', 'array-contains', batchId)),
   )
   for (const record of records.docs) {
     const fingerprints = await getDocs(query(root(uid, 'fingerprints'), where('txId', '==', record.id)))
     const links = await getDocs(query(root(uid, 'links'), where('txIds', 'array-contains', record.id)))
-    const outcome=await runTransaction(db, async (transaction) => {
+    const outcome = await runTransaction(db, async (transaction) => {
       const current = await transaction.get(record.ref),
         journal = await transaction.get(batchRef)
-      if (!current.exists() || !journal.exists() || !(current.data().batchIds as string[]).includes(batchId)) return 'missing'
+      if (!current.exists() || !journal.exists() || !(current.data().batchIds as string[]).includes(batchId))
+        return 'missing'
       if (journal.data().status !== 'revoking') throw new Error('批次撤销状态已改变，请刷新重试')
       const ids = (current.data().batchIds as string[]).filter((id) => id !== batchId)
       const otherBatches = await Promise.all(
@@ -755,13 +798,14 @@ export async function removeCloudBatch(uid: string, batchId: string): Promise<{r
           transaction.update(item.ref, { status: 'removed', revision: item.data().revision + 1 })
       return 'removed'
     })
-    if(outcome==='removed')removed++;else if(outcome==='retained')retained++
+    if (outcome === 'removed') removed++
+    else if (outcome === 'retained') retained++
   }
   await runTransaction(db, async (transaction) => {
     const batch = await transaction.get(batchRef)
     if (batch.exists()) transaction.update(batchRef, { status: 'failed', count: 0 })
   })
-  return {removed,retained}
+  return { removed, retained }
 }
 export async function saveCloudOwnerIdentity(uid: string, ownerName: string, expectedName: string) {
   const { db } = initFirebase()

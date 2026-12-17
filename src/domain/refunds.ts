@@ -219,9 +219,19 @@ function lowerBound(rows: Transaction[], date: string): number {
   }
   return lo
 }
-export type RefundMatchCache={revision:number;pools:Map<string,{signature:string;ids:string[];revision:number}>;refunds:Map<string,{signature:string;candidate:RefundCandidate}>}
-export function createRefundMatchCache():RefundMatchCache{return {revision:0,pools:new Map(),refunds:new Map()}}
-export function buildRefundCandidates(ledger: Ledger, index: RefundIndex,incremental?:RefundMatchCache): RefundCandidate[] {
+export type RefundMatchCache = {
+  revision: number
+  pools: Map<string, { signature: string; ids: string[]; revision: number }>
+  refunds: Map<string, { signature: string; candidate: RefundCandidate }>
+}
+export function createRefundMatchCache(): RefundMatchCache {
+  return { revision: 0, pools: new Map(), refunds: new Map() }
+}
+export function buildRefundCandidates(
+  ledger: Ledger,
+  index: RefundIndex,
+  incremental?: RefundMatchCache,
+): RefundCandidate[] {
   const annotations = new Map(ledger.annotations.map((a) => [a.txId, a])),
     groups = new Map<string, Transaction[]>(),
     exact = new Map<string, Transaction[]>(),
@@ -251,15 +261,43 @@ export function buildRefundCandidates(ledger: Ledger, index: RefundIndex,increme
         orders.set(key, list)
       }
     }
-  const poolVersions=new Map<Transaction[],number>(),currentPoolKeys=new Set<string>(),txById=new Map(ledger.transactions.map(tx=>[tx.txId,tx]))
-  for(const [prefix,map] of [['merchant',groups],['exact',exact],['order',orders]] as const)for(const [key,list] of map){
-    const cacheKey=`${prefix}:${key}`;currentPoolKeys.add(cacheKey)
-    const signature=JSON.stringify(list.map(tx=>[tx.txId,transactionFactSignature(tx),tx.summary,tx.counterpartyName,tx.sourceRemark,index.byPurchase.get(tx.txId)?.toString()??'0']))
-    const old=incremental?.pools.get(cacheKey)
-    if(old?.signature===signature){for(let i=0;i<old.ids.length;i++)list[i]=txById.get(old.ids[i]!)!;list.length=old.ids.length;poolVersions.set(list,old.revision)}
-    else {list.sort((a,b)=>a.bookingDate.localeCompare(b.bookingDate)||a.txId.localeCompare(b.txId));if(incremental){const revision=++incremental.revision;incremental.pools.set(cacheKey,{signature,ids:list.map(tx=>tx.txId),revision});poolVersions.set(list,revision)}}
-  }
-  if(incremental)for(const key of incremental.pools.keys())if(!currentPoolKeys.has(key))incremental.pools.delete(key)
+  const poolVersions = new Map<Transaction[], number>(),
+    currentPoolKeys = new Set<string>(),
+    txById = new Map(ledger.transactions.map((tx) => [tx.txId, tx]))
+  for (const [prefix, map] of [
+    ['merchant', groups],
+    ['exact', exact],
+    ['order', orders],
+  ] as const)
+    for (const [key, list] of map) {
+      const cacheKey = `${prefix}:${key}`
+      currentPoolKeys.add(cacheKey)
+      const signature = JSON.stringify(
+        list.map((tx) => [
+          tx.txId,
+          transactionFactSignature(tx),
+          tx.summary,
+          tx.counterpartyName,
+          tx.sourceRemark,
+          index.byPurchase.get(tx.txId)?.toString() ?? '0',
+        ]),
+      )
+      const old = incremental?.pools.get(cacheKey)
+      if (old?.signature === signature) {
+        for (let i = 0; i < old.ids.length; i++) list[i] = txById.get(old.ids[i]!)!
+        list.length = old.ids.length
+        poolVersions.set(list, old.revision)
+      } else {
+        list.sort((a, b) => a.bookingDate.localeCompare(b.bookingDate) || a.txId.localeCompare(b.txId))
+        if (incremental) {
+          const revision = ++incremental.revision
+          incremental.pools.set(cacheKey, { signature, ids: list.map((tx) => tx.txId), revision })
+          poolVersions.set(list, revision)
+        }
+      }
+    }
+  if (incremental)
+    for (const key of incremental.pools.keys()) if (!currentPoolKeys.has(key)) incremental.pools.delete(key)
   const rejected = new Set(
     (ledger.refundAllocations ?? []).filter((a) => a.status === 'rejected').map((a) => a.refundTxId),
   )
@@ -299,10 +337,31 @@ export function buildRefundCandidates(ledger: Ledger, index: RefundIndex,increme
       first = lowerBound(source, addDays(refund.bookingDate, -90))
       last = lowerBound(source, addDays(refund.bookingDate, 1))
     }
-    if(!orderList.length&&source===exactList&&last-first<=64&&!source.slice(first,last).some(available)){source=fallback;first=lowerBound(source,addDays(refund.bookingDate,-90));last=lowerBound(source,addDays(refund.bookingDate,1))}
-    const candidateSignature=JSON.stringify([transactionFactSignature(refund),refund.summary,refund.counterpartyName,refund.sourceRemark,poolVersions.get(source)??0,first,last,!!orderList.length])
-    const cachedCandidate=incremental?.refunds.get(refund.txId)
-    if(cachedCandidate?.signature===candidateSignature){result.push({...cachedCandidate.candidate,evidence:[...cachedCandidate.candidate.evidence]});continue}
+    if (
+      !orderList.length &&
+      source === exactList &&
+      last - first <= 64 &&
+      !source.slice(first, last).some(available)
+    ) {
+      source = fallback
+      first = lowerBound(source, addDays(refund.bookingDate, -90))
+      last = lowerBound(source, addDays(refund.bookingDate, 1))
+    }
+    const candidateSignature = JSON.stringify([
+      transactionFactSignature(refund),
+      refund.summary,
+      refund.counterpartyName,
+      refund.sourceRemark,
+      poolVersions.get(source) ?? 0,
+      first,
+      last,
+      !!orderList.length,
+    ])
+    const cachedCandidate = incremental?.refunds.get(refund.txId)
+    if (cachedCandidate?.signature === candidateSignature) {
+      result.push({ ...cachedCandidate.candidate, evidence: [...cachedCandidate.candidate.evidence] })
+      continue
+    }
     const dense = last - first > 64,
       purchases = source.slice(first, Math.min(last, first + 64)).filter(available),
       unique = purchases.length === 1 && !dense
@@ -318,7 +377,7 @@ export function buildRefundCandidates(ledger: Ledger, index: RefundIndex,increme
       p.accountId === refund.accountId &&
       (orderList.length || full)
     )
-    const candidate:RefundCandidate={
+    const candidate: RefundCandidate = {
       refund,
       purchases: purchases.slice(0, 20),
       confidence: high
@@ -335,10 +394,13 @@ export function buildRefundCandidates(ledger: Ledger, index: RefundIndex,increme
         dense ? '候选密集，仅展示前20条，不能自动配对' : '同日时间未知、跨卡或超过30天时必须人工核对',
       ],
     }
-    incremental?.refunds.set(refund.txId,{signature:candidateSignature,candidate})
-    result.push({...candidate,evidence:[...candidate.evidence]})
+    incremental?.refunds.set(refund.txId, { signature: candidateSignature, candidate })
+    result.push({ ...candidate, evidence: [...candidate.evidence] })
   }
-  if(incremental){const active=new Set(result.map(candidate=>candidate.refund.txId));for(const id of incremental.refunds.keys())if(!active.has(id))incremental.refunds.delete(id)}
+  if (incremental) {
+    const active = new Set(result.map((candidate) => candidate.refund.txId))
+    for (const id of incremental.refunds.keys()) if (!active.has(id)) incremental.refunds.delete(id)
+  }
   const competitions = new Map<string, number>()
   for (const candidate of result)
     if (candidate.confidence === 'high') {

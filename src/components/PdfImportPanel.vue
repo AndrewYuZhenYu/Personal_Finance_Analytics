@@ -12,7 +12,7 @@ type PdfEntry = {
   detail: string
   parsed: number
   unparsed: number
-  sourceHash?:string
+  sourceHash?: string
   cached?: { rows: unknown[]; report: PdfReport; requiresReview: boolean }
 }
 type PdfReport = {
@@ -28,7 +28,11 @@ type PdfResult = {
     records: StandardRecord[]
     requiresReview: boolean
   }[]
-  cachedResults?: { id: number;sourceHash:string; result: { rows: unknown[]; report: PdfReport; requiresReview: boolean } }[]
+  cachedResults?: {
+    id: number
+    sourceHash: string
+    result: { rows: unknown[]; report: PdfReport; requiresReview: boolean }
+  }[]
   standardRows?: StandardRecord[]
   rows?: unknown[]
   xlsx: Uint8Array | null
@@ -206,7 +210,10 @@ function cancelConversion() {
 function finishResult(batch: PdfEntry[], outcomes: Map<number, string>, converted: PdfResult) {
   for (const cache of converted.cachedResults ?? []) {
     const entry = entries.value.find((entry) => entry.id === cache.id)
-    if (entry) {entry.cached = markRaw(cache.result);entry.sourceHash=cache.sourceHash}
+    if (entry) {
+      entry.cached = markRaw(cache.result)
+      entry.sourceHash = cache.sourceHash
+    }
   }
   result.value = converted
   const counts = { ok: 0, failed: 0, review: 0, duplicate: 0, unknown: 0 }
@@ -321,7 +328,7 @@ function startConversion() {
         id: entry.id,
         file: entry.file,
         password: entry.password || undefined,
-        sourceHash:entry.sourceHash,
+        sourceHash: entry.sourceHash,
         cached: entry.cached ? entry.cached : undefined,
       })),
     })
@@ -341,20 +348,60 @@ function download(bytes: Uint8Array, name: string, mime: string) {
   link.remove()
   setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
-const exportingXlsx=ref(false)
-let exportWorker:Worker|null=null,exportTimer:ReturnType<typeof setTimeout>|null=null
-function stopExport(){exportWorker?.terminate();exportWorker=null;if(exportTimer)clearTimeout(exportTimer);exportTimer=null;exportingXlsx.value=false}
-function downloadXlsx(){
-  const current=result.value;if(!current||exportingXlsx.value)return
-  const deliver=(bytes:Uint8Array)=>download(bytes,'银行流水总表.xlsx','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
-  if(current.xlsx){deliver(current.xlsx);return}
-  const epoch=sourceEpoch;exportingXlsx.value=true
-  try{const worker=new Worker(new URL('../workers/bank-pdf.worker.ts',import.meta.url),{type:'module'});exportWorker=worker
-    worker.onmessage=(event:MessageEvent<{type:string;bytes?:Uint8Array;error?:string}>)=>{if(epoch!==sourceEpoch){stopExport();return}if(event.data.type==='xlsx'&&event.data.bytes){current.xlsx=event.data.bytes;deliver(event.data.bytes);stopExport()}else if(event.data.error){message.value=event.data.error;stopExport()}}
-    worker.onerror=()=>{message.value='XLSX导出线程失败，可重试';stopExport()}
-    exportTimer=setTimeout(()=>{message.value='XLSX生成超时，可重试';stopExport()},60000)
-    worker.postMessage({type:'export_xlsx',rows:(current.cachedResults??[]).map(cache=>cache.result.rows)})
-  }catch{message.value='无法启动XLSX生成';stopExport()}
+const exportingXlsx = ref(false)
+let exportWorker: Worker | null = null,
+  exportTimer: ReturnType<typeof setTimeout> | null = null
+function stopExport() {
+  exportWorker?.terminate()
+  exportWorker = null
+  if (exportTimer) clearTimeout(exportTimer)
+  exportTimer = null
+  exportingXlsx.value = false
+}
+function downloadXlsx() {
+  const current = result.value
+  if (!current || exportingXlsx.value) return
+  const deliver = (bytes: Uint8Array) =>
+    download(bytes, '银行流水总表.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+  if (current.xlsx) {
+    deliver(current.xlsx)
+    return
+  }
+  const epoch = sourceEpoch
+  exportingXlsx.value = true
+  try {
+    const worker = new Worker(new URL('../workers/bank-pdf.worker.ts', import.meta.url), { type: 'module' })
+    exportWorker = worker
+    worker.onmessage = (event: MessageEvent<{ type: string; bytes?: Uint8Array; error?: string }>) => {
+      if (epoch !== sourceEpoch) {
+        stopExport()
+        return
+      }
+      if (event.data.type === 'xlsx' && event.data.bytes) {
+        current.xlsx = event.data.bytes
+        deliver(event.data.bytes)
+        stopExport()
+      } else if (event.data.error) {
+        message.value = event.data.error
+        stopExport()
+      }
+    }
+    worker.onerror = () => {
+      message.value = 'XLSX导出线程失败，可重试'
+      stopExport()
+    }
+    exportTimer = setTimeout(() => {
+      message.value = 'XLSX生成超时，可重试'
+      stopExport()
+    }, 60000)
+    worker.postMessage({
+      type: 'export_xlsx',
+      rows: (current.cachedResults ?? []).map((cache) => cache.result.rows),
+    })
+  } catch {
+    message.value = '无法启动XLSX生成'
+    stopExport()
+  }
 }
 function downloadReport() {
   if (result.value)
@@ -563,7 +610,7 @@ onBeforeUnmount(() => {
           :disabled="exportingXlsx || !result.sources?.length || store.ledger.settings.privacy"
           @click="downloadXlsx"
         >
-          {{ exportingXlsx?'正在生成 XLSX…':'下载 XLSX' }}
+          {{ exportingXlsx ? '正在生成 XLSX…' : '下载 XLSX' }}
         </button>
         <button class="ghost" type="button" :disabled="store.ledger.settings.privacy" @click="downloadReport">
           下载检查报告

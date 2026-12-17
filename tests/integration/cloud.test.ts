@@ -123,11 +123,28 @@ test('v3 源行补录/重复、退款竞争与可恢复批次撤销（虚构数�
     const overlap = await prepare('b'.repeat(64))
     expect(await commitCloudImport(user.uid, overlap.preview, overlap.ledger)).toBe(0)
     // Twelve overlaps must not lose each file's genuinely new row after batchIds reaches ten.
-    let warning=''
-    for(let source=0;source<12;source++){
-      const current=await loadCloud(user.uid),extra:StandardRecord={sourceId:'new-row',sourceRow:6,original:{},values:{...records[0]!.values,'交易金额':`-${source+1}`,'交易参考号':`NEW-SYNTHETIC-${source}`}}
-      const preview=await attachAccountDigests(buildImportPreview([...records,extra],(source+20).toString(16).padStart(64,'0'),current),current)
-      expect(await commitCloudImport(user.uid,preview,current,undefined,result=>{warning=result.message})).toBe(1)
+    let warning = ''
+    for (let source = 0; source < 12; source++) {
+      const current = await loadCloud(user.uid),
+        extra: StandardRecord = {
+          sourceId: 'new-row',
+          sourceRow: 6,
+          original: {},
+          values: {
+            ...records[0]!.values,
+            交易金额: `-${source + 1}`,
+            交易参考号: `NEW-SYNTHETIC-${source}`,
+          },
+        }
+      const preview = await attachAccountDigests(
+        buildImportPreview([...records, extra], (source + 20).toString(16).padStart(64, '0'), current),
+        current,
+      )
+      expect(
+        await commitCloudImport(user.uid, preview, current, undefined, (result) => {
+          warning = result.message
+        }),
+      ).toBe(1)
     }
     expect(warning).toContain('未登记新来源')
     const removeId = await importBatchId(second.preview)

@@ -39,7 +39,15 @@ try {
   const originalHandler = scope.onmessage as ((event: MessageEvent) => void) | null
   let converting = false
   scope.onmessage = async (event) => {
-    if(event.data.type==='export_xlsx'){try{const merged=finish(event.data.rows as unknown[][],newReport(),event.data.rows.length);scope.postMessage({type:'xlsx',bytes:makeXlsx(merged.rows)})}catch{scope.postMessage({type:'error',error:'XLSX生成失败'})}return}
+    if (event.data.type === 'export_xlsx') {
+      try {
+        const merged = finish(event.data.rows as unknown[][], newReport(), event.data.rows.length)
+        scope.postMessage({ type: 'xlsx', bytes: makeXlsx(merged.rows) })
+      } catch {
+        scope.postMessage({ type: 'error', error: 'XLSX生成失败' })
+      }
+      return
+    }
     if (event.data.type !== 'convertCached') {
       originalHandler?.(event)
       return
@@ -52,14 +60,18 @@ try {
     try {
       const inputs = event.data.inputs as {
         id: number
-        sourceHash?:string
+        sourceHash?: string
         file: File
         password?: string
         cached?: Awaited<ReturnType<typeof convertBankPdfs>>
       }[]
       const report = newReport(),
         files: unknown[][] = [],
-        cachedResults: { id: number; sourceHash:string;result: Awaited<ReturnType<typeof convertBankPdfs>> }[] = []
+        cachedResults: {
+          id: number
+          sourceHash: string
+          result: Awaited<ReturnType<typeof convertBankPdfs>>
+        }[] = []
       const hashes = new Map<string, string>()
       const sources: {
         id: number
@@ -69,10 +81,13 @@ try {
         requiresReview: boolean
       }[] = []
       for (const [index, input] of inputs.entries()) {
-        const bytes = input.cached&&input.sourceHash?undefined:await input.file.arrayBuffer()
-        const digest = input.cached&&input.sourceHash?input.sourceHash:Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes!)), (b) =>
-          b.toString(16).padStart(2, '0'),
-        ).join('')
+        const bytes = input.cached && input.sourceHash ? undefined : await input.file.arrayBuffer()
+        const digest =
+          input.cached && input.sourceHash
+            ? input.sourceHash
+            : Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes!)), (b) =>
+                b.toString(16).padStart(2, '0'),
+              ).join('')
         if (hashes.has(digest)) {
           report.exact_file_duplicates.push({ skipped: input.file.name, kept: hashes.get(digest) })
           scope.postMessage({
@@ -83,7 +98,7 @@ try {
         }
         const converted =
           input.cached ??
-          (await convertBankPdfs([{ name:input.file.name,bytes:bytes!, password: input.password }], {
+          (await convertBankPdfs([{ name: input.file.name, bytes: bytes!, password: input.password }], {
             xlsx: false,
             onProgress: (progress) =>
               scope.postMessage({ type: 'progress', progress: { ...progress, index } }),
@@ -100,7 +115,7 @@ try {
             },
           })
         if (converted.report.files.every((file) => ['ok', 'review'].includes(file.status))) {
-          cachedResults.push({ id: input.id,sourceHash:digest,result: converted })
+          cachedResults.push({ id: input.id, sourceHash: digest, result: converted })
           hashes.set(digest, input.file.name)
         }
         const occurrences = new Map<string, number>()

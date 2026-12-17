@@ -26,7 +26,8 @@ watch([currency, search], () => {
 watch(pages, (count) => {
   page.value = Math.min(page.value, count)
 })
-const confirmedPage=ref(1),positivePage=ref(1)
+const confirmedPage = ref(1),
+  positivePage = ref(1)
 const confirmed = computed(() => store.refundState.index.valid.filter((a) => a.currency === currency.value))
 
 const totals = computed(() => {
@@ -62,7 +63,10 @@ const purchases = computed(() =>
         `${row.tx.summary} ${row.tx.counterpartyName} ${row.tx.bookingDate}`.includes(purchaseSearch.value)),
   ),
 )
-watch([()=>confirmed.value.length,()=>positiveRows.value.length],()=>{confirmedPage.value=Math.min(confirmedPage.value,Math.max(1,Math.ceil(confirmed.value.length/50)));positivePage.value=Math.min(positivePage.value,Math.max(1,Math.ceil(positiveRows.value.length/50)))})
+watch([() => confirmed.value.length, () => positiveRows.value.length], () => {
+  confirmedPage.value = Math.min(confirmedPage.value, Math.max(1, Math.ceil(confirmed.value.length / 50)))
+  positivePage.value = Math.min(positivePage.value, Math.max(1, Math.ceil(positiveRows.value.length / 50)))
+})
 watch([purchaseSearch, currency], () => {
   manualPage.value = 1
   manualPurchase.value = ''
@@ -216,10 +220,17 @@ function confirmHigh() {
       <p>先搜索退款，再搜索原支付；明确选择两端并填写理由，不能跨币种或超额。</p>
       <select v-model="manualRefund" :disabled="store.refundBusy">
         <option value="">选择正向退款流水</option>
-        <option v-for="row in positiveRows.slice((positivePage-1)*50,positivePage*50)" :key="row.tx.txId" :value="row.tx.txId">
+        <option
+          v-for="row in positiveRows.slice((positivePage - 1) * 50, positivePage * 50)"
+          :key="row.tx.txId"
+          :value="row.tx.txId"
+        >
           {{ label(row.tx.txId) }}
         </option></select
-      ><button :disabled="positivePage<=1" @click="positivePage--">退款上一页</button><span>{{positivePage}} / {{Math.max(1,Math.ceil(positiveRows.length/50))}}</span><button :disabled="positivePage*50>=positiveRows.length" @click="positivePage++">退款下一页</button><input v-model="purchaseSearch" placeholder="搜索原支付日期/商户/摘要" /><select
+      ><button :disabled="positivePage <= 1" @click="positivePage--">退款上一页</button
+      ><span>{{ positivePage }} / {{ Math.max(1, Math.ceil(positiveRows.length / 50)) }}</span
+      ><button :disabled="positivePage * 50 >= positiveRows.length" @click="positivePage++">退款下一页</button
+      ><input v-model="purchaseSearch" placeholder="搜索原支付日期/商户/摘要" /><select
         v-model="manualPurchase"
         :disabled="store.refundBusy"
       >
@@ -241,8 +252,15 @@ function confirmHigh() {
         人工确认
       </button>
     </details>
-    <h3>已冲销</h3><button :disabled="confirmedPage<=1" @click="confirmedPage--">上一页</button><span>{{confirmedPage}} / {{Math.max(1,Math.ceil(confirmed.length/50))}}</span><button :disabled="confirmedPage*50>=confirmed.length" @click="confirmedPage++">下一页</button>
-    <div v-for="allocation in confirmed.slice((confirmedPage-1)*50,confirmedPage*50)" :key="allocation.refundTxId" class="setting-row">
+    <h3>已冲销</h3>
+    <button :disabled="confirmedPage <= 1" @click="confirmedPage--">上一页</button
+    ><span>{{ confirmedPage }} / {{ Math.max(1, Math.ceil(confirmed.length / 50)) }}</span
+    ><button :disabled="confirmedPage * 50 >= confirmed.length" @click="confirmedPage++">下一页</button>
+    <div
+      v-for="allocation in confirmed.slice((confirmedPage - 1) * 50, confirmedPage * 50)"
+      :key="allocation.refundTxId"
+      class="setting-row"
+    >
       <span
         >{{ label(allocation.purchaseTxId) }} ← {{ label(allocation.refundTxId) }}；{{
           store.ledger.settings.privacy ? '••••' : allocation.evidence

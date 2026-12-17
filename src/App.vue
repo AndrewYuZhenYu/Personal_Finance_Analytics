@@ -929,8 +929,8 @@ async function removeBatch(id: string) {
   )
     return
   try {
-    const result=await store.removeBatch(id)
-    feedback.value = `批次已撤销：本次删除${result.removed}笔、保留其他有效来源${result.retained}笔；原有退款缺失端点会列为无效待核对` 
+    const result = await store.removeBatch(id)
+    feedback.value = `批次已撤销：本次删除${result.removed}笔、保留其他有效来源${result.retained}笔；原有退款缺失端点会列为无效待核对`
   } catch (error) {
     feedback.value = error instanceof Error ? error.message : '撤销失败'
   }
@@ -2073,8 +2073,8 @@ function openDrillTransaction(tx: Transaction) {
                 <TransitionGroup name="merchant" tag="div">
                   <div v-for="group in pendingMerchantGroups" :key="group.key" class="merchant-confirm-row">
                     <div>
-                      <strong>{{ store.ledger.settings.privacy ? '••••' : group.key }}</strong
-                      ><small>{{ group.count }} 笔 · {{ amount(group.amount) }}</small
+                      <strong>{{ store.ledger.settings.privacy ? '••••' : group.key }}</strong><small
+                        >{{ group.count }} 笔 · {{ amount(group.amount) }}</small
                       ><button
                         type="button"
                         :disabled="
@@ -2914,7 +2914,11 @@ function openDrillTransaction(tx: Transaction) {
           >
             {{ row.tx.bookingDate }} ·
             {{ store.ledger.settings.privacy ? '••••' : row.tx.counterpartyName || row.tx.summary }}
-            <strong>有效 {{ amount(row.effectiveSigned,row.tx.currency) }}</strong><small>原额 {{ amount(row.rawSigned,row.tx.currency) }} · 已退 {{ amount(row.refundAllocated,row.tx.currency) }}</small>
+            <strong>有效 {{ amount(row.effectiveSigned, row.tx.currency) }}</strong
+            ><small
+              >原额 {{ amount(row.rawSigned, row.tx.currency) }} · 已退
+              {{ amount(row.refundAllocated, row.tx.currency) }}</small
+            >
           </button>
           <div v-if="!drillRows.length" class="empty-small">
             没有可直接匹配的交易。可在交易总账使用筛选查看。

@@ -60,7 +60,11 @@ function cellValue(cell: ExcelJS.Cell): unknown {
   if (value && typeof value === 'object' && 'text' in value) return value.text
   return value
 }
-export type ImportContext = { accounts: Account[]; transactions: (Pick<Transaction,'fingerprint'>&Partial<Pick<Transaction,'txId'|'accountId'|'currency'|'reference'|'bookingDate'|'amount'>>)[] }
+export type ImportContext = {
+  accounts: Account[]
+  transactions: (Pick<Transaction, 'fingerprint'> &
+    Partial<Pick<Transaction, 'txId' | 'accountId' | 'currency' | 'reference' | 'bookingDate' | 'amount'>>)[]
+}
 export function importContext(ledger: ImportContext): ImportContext {
   return {
     accounts: ledger.accounts.map((account) => ({
@@ -106,7 +110,7 @@ export type PreviewRow = {
   decision: 'keep' | 'skip' | 'pending'
 }
 export type ImportPreview = {
-  uniqueBankReferences?:boolean
+  uniqueBankReferences?: boolean
   fileHash: string
   sheetNames: string[]
   selectedSheet: string
@@ -125,7 +129,7 @@ export async function importPlanHash(preview: ImportPreview): Promise<string> {
     new TextEncoder().encode(
       JSON.stringify([
         preview.selectedSheet,
-        preview.uniqueBankReferences??false,
+        preview.uniqueBankReferences ?? false,
         preview.rows.map((row) => [
           row.sourceId ?? row.sourceRow,
           row.decision === 'keep' || row.status === 'duplicate' ? 'import' : 'skip',
@@ -206,11 +210,46 @@ export function transactionFingerprint(tx: Transaction): string {
     norm(tx.reference),
   ])
 }
-export function bankReferenceIdentity(tx:Pick<Transaction,'accountId'|'currency'|'reference'>):string{return JSON.stringify(['bank-reference-v1',tx.accountId,tx.currency,tx.reference.normalize('NFKC').trim()])}
-export function sameReferenceFacts(a:Pick<Transaction,'accountId'|'currency'|'bookingDate'|'amount'>,b:Pick<Transaction,'accountId'|'currency'|'bookingDate'|'amount'>){return a.accountId===b.accountId&&a.currency===b.currency&&a.bookingDate===b.bookingDate&&a.amount.minor===b.amount.minor}
-export function matchImportRows(rows: PreviewRow[], ledger: ImportContext,uniqueBankReferences=false): PreviewRow[] {
-  const sourceReferences=new Map<string,number>(),historicalReferences=new Map<string,typeof ledger.transactions>()
-  if(uniqueBankReferences){for(const row of rows)if(row.tx?.reference){const key=bankReferenceIdentity(row.tx);sourceReferences.set(key,(sourceReferences.get(key)??0)+1)}for(const tx of ledger.transactions)if(tx.reference&&tx.accountId&&tx.currency){const key=bankReferenceIdentity(tx as Transaction),list=historicalReferences.get(key)??[];list.push(tx);historicalReferences.set(key,list)}}
+export function bankReferenceIdentity(tx: Pick<Transaction, 'accountId' | 'currency' | 'reference'>): string {
+  return JSON.stringify([
+    'bank-reference-v1',
+    tx.accountId,
+    tx.currency,
+    tx.reference.normalize('NFKC').trim(),
+  ])
+}
+export function sameReferenceFacts(
+  a: Pick<Transaction, 'accountId' | 'currency' | 'bookingDate' | 'amount'>,
+  b: Pick<Transaction, 'accountId' | 'currency' | 'bookingDate' | 'amount'>,
+) {
+  return (
+    a.accountId === b.accountId &&
+    a.currency === b.currency &&
+    a.bookingDate === b.bookingDate &&
+    a.amount.minor === b.amount.minor
+  )
+}
+export function matchImportRows(
+  rows: PreviewRow[],
+  ledger: ImportContext,
+  uniqueBankReferences = false,
+): PreviewRow[] {
+  const sourceReferences = new Map<string, number>(),
+    historicalReferences = new Map<string, typeof ledger.transactions>()
+  if (uniqueBankReferences) {
+    for (const row of rows)
+      if (row.tx?.reference) {
+        const key = bankReferenceIdentity(row.tx)
+        sourceReferences.set(key, (sourceReferences.get(key) ?? 0) + 1)
+      }
+    for (const tx of ledger.transactions)
+      if (tx.reference && tx.accountId && tx.currency) {
+        const key = bankReferenceIdentity(tx as Transaction),
+          list = historicalReferences.get(key) ?? []
+        list.push(tx)
+        historicalReferences.set(key, list)
+      }
+  }
   const existing = new Map<string, number>()
   for (const tx of ledger.transactions) {
     existing.set(tx.fingerprint, (existing.get(tx.fingerprint) ?? 0) + 1)
@@ -219,13 +258,31 @@ export function matchImportRows(rows: PreviewRow[], ledger: ImportContext,unique
   for (const row of rows) {
     const tx = row.tx
     if (!tx || row.status === 'error') continue
-    delete row.matchedTxId;delete row.uniqueReference
-    if(uniqueBankReferences&&tx.reference){
-      const key=bankReferenceIdentity(tx),history=historicalReferences.get(key)??[]
-      if(sourceReferences.get(key)===1&&history.length<=1){
-        const old=history[0];row.uniqueReference=true
-        if(old){if(!old.amount||!old.bookingDate||!sameReferenceFacts(tx,old as Transaction)){row.status='suspected';row.decision='pending';row.uniqueReference=false;continue}row.status='duplicate';row.decision='skip';row.matchedTxId=old.txId;continue}
-      }else {row.status='suspected';row.decision='pending';continue}
+    delete row.matchedTxId
+    delete row.uniqueReference
+    if (uniqueBankReferences && tx.reference) {
+      const key = bankReferenceIdentity(tx),
+        history = historicalReferences.get(key) ?? []
+      if (sourceReferences.get(key) === 1 && history.length <= 1) {
+        const old = history[0]
+        row.uniqueReference = true
+        if (old) {
+          if (!old.amount || !old.bookingDate || !sameReferenceFacts(tx, old as Transaction)) {
+            row.status = 'suspected'
+            row.decision = 'pending'
+            row.uniqueReference = false
+            continue
+          }
+          row.status = 'duplicate'
+          row.decision = 'skip'
+          row.matchedTxId = old.txId
+          continue
+        }
+      } else {
+        row.status = 'suspected'
+        row.decision = 'pending'
+        continue
+      }
     }
     const count = (seen.get(tx.fingerprint) ?? 0) + 1
     seen.set(tx.fingerprint, count)
@@ -501,7 +558,7 @@ export async function attachAccountDigests(
         `新账户「${account.displayName}」仅尾号与历史相似，请明确绑定或确认保留为新账户`,
       )
   }
-  matchImportRows(preview.rows, ledger,preview.uniqueBankReferences)
+  matchImportRows(preview.rows, ledger, preview.uniqueBankReferences)
   return preview
 }
 export function bindPreviewAccount(
@@ -527,7 +584,7 @@ export function bindPreviewAccount(
       .filter((row) => row.status === 'suspected' && row.decision !== 'pending')
       .map((row) => [row.sourceRow, row.decision]),
   )
-  matchImportRows(preview.rows, ledger,preview.uniqueBankReferences)
+  matchImportRows(preview.rows, ledger, preview.uniqueBankReferences)
   for (const row of preview.rows)
     if (row.status === 'suspected' && decisions.has(row.sourceRow))
       row.decision = decisions.get(row.sourceRow)!

@@ -86,7 +86,18 @@ function bindAccount(id: string) {
     message.value = error instanceof Error ? error.message : '账户绑定失败'
   }
 }
-function updateReferenceMode(){if(!preview.value||committing.value)return;const decisions=new Map(preview.value.rows.filter(row=>row.status==='suspected'&&row.decision!=='pending').map(row=>[row.sourceRow,row.decision]));matchImportRows(preview.value.rows,store.ledger,preview.value.uniqueBankReferences);for(const row of preview.value.rows)if(row.status==='suspected'&&decisions.has(row.sourceRow))row.decision=decisions.get(row.sourceRow)!}
+function updateReferenceMode() {
+  if (!preview.value || committing.value) return
+  const decisions = new Map(
+    preview.value.rows
+      .filter((row) => row.status === 'suspected' && row.decision !== 'pending')
+      .map((row) => [row.sourceRow, row.decision]),
+  )
+  matchImportRows(preview.value.rows, store.ledger, preview.value.uniqueBankReferences)
+  for (const row of preview.value.rows)
+    if (row.status === 'suspected' && decisions.has(row.sourceRow))
+      row.decision = decisions.get(row.sourceRow)!
+}
 function decideSuspected(decision: 'keep' | 'skip') {
   if (committing.value) return
   for (const row of preview.value?.rows ?? []) if (row.status === 'suspected') row.decision = decision
@@ -253,7 +264,7 @@ function resetWizard() {
 }
 onBeforeUnmount(() => {
   stopWorker()
-  settle('导入界面已关闭，请核对账本后重试',committing.value?'failed':'cancelled')
+  settle('导入界面已关闭，请核对账本后重试', committing.value ? 'failed' : 'cancelled')
 })
 watch(
   () => store.sessionVersion,
@@ -733,7 +744,20 @@ async function commit() {
             </button>
           </div>
         </div>
-        <div v-if="step === 2 && preview"><details><summary>银行参考号身份核对（可选）</summary><label><input v-model="preview.uniqueBankReferences" type="checkbox" @change="updateReferenceMode" />我已核实本来源的银行参考号是每笔交易的唯一编号</label><p>仅明确保证唯一时启用；按账户、币种、参考号匹配并校验日期及金额。重复参考号或事实冲突仍需人工核对；未启用时保持复合指纹和疑似确认。</p></details>
+        <div v-if="step === 2 && preview">
+          <details>
+            <summary>银行参考号身份核对（可选）</summary>
+            <label
+              ><input
+                v-model="preview.uniqueBankReferences"
+                type="checkbox"
+                @change="updateReferenceMode"
+              />我已核实本来源的银行参考号是每笔交易的唯一编号</label
+            >
+            <p>
+              仅明确保证唯一时启用；按账户、币种、参考号匹配并校验日期及金额。重复参考号或事实冲突仍需人工核对；未启用时保持复合指纹和疑似确认。
+            </p>
+          </details>
           <div class="stat-strip">
             <span
               >新增 <b>{{ counts.new }}</b></span

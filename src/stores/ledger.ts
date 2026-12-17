@@ -189,14 +189,19 @@ export const useLedgerStore = defineStore('ledger', () => {
     refundMatching = ref(false),
     refundMatchError = ref('')
   let refundWorker: Worker | null = null,
-    refundWorkerEpoch = 0,refundWorkerSession=-1
+    refundWorkerEpoch = 0,
+    refundWorkerSession = -1
   function startRefundMatching(base: ReturnType<typeof getRefundState>) {
     const epoch = ++refundWorkerEpoch,
       currentSession = session
-    if(refundWorkerSession!==session){refundWorker?.terminate();refundWorker=null}
+    if (refundWorkerSession !== session) {
+      refundWorker?.terminate()
+      refundWorker = null
+    }
     refundMatchError.value = ''
     if (ledger.value.transactions.length < 5000) {
-      refundWorker?.terminate();refundWorker=null
+      refundWorker?.terminate()
+      refundWorker = null
       refundMatching.value = false
       refundCandidates.value = base.candidates
       return
@@ -204,11 +209,15 @@ export const useLedgerStore = defineStore('ledger', () => {
     refundCandidates.value = []
     refundMatching.value = true
     try {
-      const worker = refundWorker??new Worker(new URL('../workers/refund.worker.ts', import.meta.url), { type: 'module' })
-      refundWorkerSession=currentSession
+      const worker =
+        refundWorker ??
+        new Worker(new URL('../workers/refund.worker.ts', import.meta.url), { type: 'module' })
+      refundWorkerSession = currentSession
       refundWorker = worker
-      worker.onmessage = (event: MessageEvent<{epoch:number; candidates?: RefundCandidate[]; error?: string }>) => {
-        if (event.data.epoch!==epoch || epoch !== refundWorkerEpoch || session !== currentSession) return
+      worker.onmessage = (
+        event: MessageEvent<{ epoch: number; candidates?: RefundCandidate[]; error?: string }>,
+      ) => {
+        if (event.data.epoch !== epoch || epoch !== refundWorkerEpoch || session !== currentSession) return
         refundCandidates.value = event.data.candidates ?? []
         refundMatchError.value = event.data.error ?? ''
         refundMatching.value = false
@@ -220,7 +229,7 @@ export const useLedgerStore = defineStore('ledger', () => {
         worker.terminate()
         if (refundWorker === worker) refundWorker = null
       }
-      worker.postMessage({epoch,ledger:JSON.parse(JSON.stringify(ledger.value))})
+      worker.postMessage({ epoch, ledger: JSON.parse(JSON.stringify(ledger.value)) })
     } catch (error) {
       refundMatching.value = false
       refundMatchError.value = error instanceof Error ? error.message : '退款候选启动失败'
@@ -263,7 +272,12 @@ export const useLedgerStore = defineStore('ledger', () => {
     }
   }
   async function enterCloud(uid: string, next: Ledger, preserveTaskSession = false) {
-    if ((importing.value&&!preserveTaskSession) || metadataTasks || annotationTasks.size || refundBusy.value)
+    if (
+      (importing.value && !preserveTaskSession) ||
+      metadataTasks ||
+      annotationTasks.size ||
+      refundBusy.value
+    )
       throw new Error('有写入正在进行，请完成后切换账本')
     const { watchCloud, cloudLedgerTrusted } = await import('../repositories/cloud')
     if (ownerIdentitySaving.value || metadataTasks || annotationTasks.size)
@@ -481,14 +495,23 @@ export const useLedgerStore = defineStore('ledger', () => {
       if (account && !account.sourceAccountKeys.includes(binding.sourceKey))
         account.sourceAccountKeys.push(binding.sourceKey)
     }
+    const byId = new Map(next.transactions.map((tx) => [tx.txId, tx])),
+      byFingerprint = new Map<string, Transaction[]>()
+    for (const tx of next.transactions) {
+      const list = byFingerprint.get(tx.fingerprint) ?? []
+      list.push(tx)
+      byFingerprint.set(tx.fingerprint, list)
+    }
+    for (const list of byFingerprint.values())
+      list.sort((a, b) => a.sourceRow - b.sourceRow || a.txId.localeCompare(b.txId))
     const duplicateAppearances = new Map<string, number>()
     for (const row of duplicates) {
       const fingerprint = row.tx!.fingerprint,
         occurrence = duplicateAppearances.get(fingerprint) ?? 0
       duplicateAppearances.set(fingerprint, occurrence + 1)
-      const existing = row.matchedTxId?next.transactions.find(tx=>tx.txId===row.matchedTxId):next.transactions
-        .filter((tx) => tx.fingerprint === fingerprint)
-        .sort((a, b) => a.sourceRow - b.sourceRow || a.txId.localeCompare(b.txId))[occurrence]
+      const existing = row.matchedTxId
+        ? byId.get(row.matchedTxId)
+        : byFingerprint.get(fingerprint)?.[occurrence]
       if (existing) {
         if (!existing.batchIds.includes(batchId)) existing.batchIds.push(batchId)
       } else {
@@ -502,7 +525,7 @@ export const useLedgerStore = defineStore('ledger', () => {
     for (const row of selected) {
       const tx = row.tx!,
         id = sourceIds.get(row.sourceRow)!
-      const old = next.transactions.find((existing) => existing.txId === id)
+      const old = byId.get(id)
       if (old) {
         if (old.fingerprint !== tx.fingerprint)
           throw new Error('同源行解析结果与已入库事实不一致，已停止覆盖')
@@ -513,6 +536,7 @@ export const useLedgerStore = defineStore('ledger', () => {
       tx.txId = id
       tx.batchIds = [batchId]
       next.transactions.push(tx)
+      byId.set(id, tx)
       addedRows.push(row)
     }
     next.annotations.push(
@@ -1308,6 +1332,7 @@ export const useLedgerStore = defineStore('ledger', () => {
     if (ownerIdentitySaving.value) throw new Error('本人身份正在保存，请完成后恢复账本')
     if (mode.value !== 'local') throw new Error('恢复账本只支持本地模式')
     const previous = ledger.value
+    next = { ...next, settings: { ...next.settings } }
     if (!restoreIdentity) next.settings.ownerName = previous.settings.ownerName
     ledger.value = next
     try {
@@ -1357,7 +1382,7 @@ export const useLedgerStore = defineStore('ledger', () => {
     next.corrections = next.corrections.filter((c) => !ids.has(c.txId))
     next.batches = next.batches.filter((b) => b.batchId !== id)
     await setLedger(next)
-    return {removed:ids.size,retained:affected.length-ids.size}
+    return { removed: ids.size, retained: affected.length - ids.size }
   }
   function transactionById(id: string): Transaction | undefined {
     return ledger.value.transactions.find((t) => t.txId === id)

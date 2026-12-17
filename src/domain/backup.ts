@@ -83,7 +83,18 @@ export function validateBackup(input: unknown): Ledger {
     ledger.links.map((link) => link.linkId),
     '关联',
   )
-  for(const link of ledger.links){if(!['transfer','refund','repayment'].includes(link.type)||!['confirmed','removed'].includes(link.status)||!Array.isArray(link.txIds)||link.txIds.length<2||link.txIds.some(id=>typeof id!=='string')||!Number.isInteger(link.revision)||link.revision<1)throw new Error('关联结构或修订版本无效')}
+  for (const link of ledger.links) {
+    if (
+      !['transfer', 'refund', 'repayment'].includes(link.type) ||
+      !['confirmed', 'removed'].includes(link.status) ||
+      !Array.isArray(link.txIds) ||
+      link.txIds.length < 2 ||
+      link.txIds.some((id) => typeof id !== 'string') ||
+      !Number.isInteger(link.revision) ||
+      link.revision < 1
+    )
+      throw new Error('关联结构或修订版本无效')
+  }
   for (const link of ledger.links)
     if (link.type !== 'refund' && link.txIds.some((id) => !txIds.has(id)))
       throw new Error('关联引用了不存在的交易')

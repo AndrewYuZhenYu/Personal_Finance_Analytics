@@ -218,6 +218,7 @@ watch(
 )
 watch(zoomAxis, () => {
   zoomState = {}
+  instance?.dispatchAction({ type: 'dataZoom', start: 0, end: 100 })
 })
 onMounted(() => {
   if (element.value) {
