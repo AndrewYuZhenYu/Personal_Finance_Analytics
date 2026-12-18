@@ -445,6 +445,22 @@ const drillPage = ref(1)
 watch(drillLabel, () => {
   drillPage.value = 1
 })
+watch(
+  () => drillRows.value.length,
+  (count) => {
+    drillPage.value = Math.min(drillPage.value, Math.max(1, Math.ceil(count / 100)))
+  },
+)
+const recentOverviewRows = computed(() =>
+  [...store.analytics.rows]
+    .sort(
+      (a, b) =>
+        b.tx.bookingDate.localeCompare(a.tx.bookingDate) ||
+        (b.tx.transactionTime ?? '').localeCompare(a.tx.transactionTime ?? '') ||
+        b.tx.sourceRow - a.tx.sourceRow,
+    )
+    .slice(0, 6),
+)
 const expandedMerchant = ref(''),
   merchantDetailPage = ref(1),
   merchantExcluded = ref<string[]>([])
@@ -692,8 +708,10 @@ function openTx(tx: Transaction) {
   correctionReason.value = ''
   correctionError.value = ''
 }
+const correctionSaving = ref(false)
 async function saveCorrection() {
-  if (!drawerTx.value) return
+  if (!drawerTx.value || correctionSaving.value) return
+  correctionSaving.value = true
   try {
     await store.correctTransaction(
       drawerTx.value.txId,
@@ -706,6 +724,8 @@ async function saveCorrection() {
     correctionReason.value = ''
   } catch (e) {
     correctionError.value = e instanceof Error ? e.message : '更正失败'
+  } finally {
+    correctionSaving.value = false
   }
 }
 async function saveTx() {
@@ -893,8 +913,10 @@ async function previewRestore(event: Event) {
     feedback.value = e instanceof Error ? e.message : '备份格式错误'
   }
 }
+const restoringBackup = ref(false)
 async function applyRestore() {
-  if (!restorePlan.value || store.mode !== 'local') return
+  if (!restorePlan.value || store.mode !== 'local' || restoringBackup.value) return
+  restoringBackup.value = true
   try {
     const next = JSON.parse(JSON.stringify(store.ledger)) as Ledger
     if (restoreMode.value === 'replace') {
@@ -915,6 +937,8 @@ async function applyRestore() {
     feedback.value = '备份已恢复，图表已更新'
   } catch (error) {
     feedback.value = error instanceof Error ? error.message : '备份恢复失败，原账本未更改'
+  } finally {
+    restoringBackup.value = false
   }
 }
 const revokingBatchId = ref('')
@@ -1268,19 +1292,15 @@ function openDrillTransaction(tx: Transaction) {
               </div>
               <div class="mini-list">
                 <button
-                  v-for="row in [...store.analytics.rows]
-                    .sort(
-                      (a, b) =>
-                        b.tx.bookingDate.localeCompare(a.tx.bookingDate) ||
-                        (b.tx.transactionTime ?? '').localeCompare(a.tx.transactionTime ?? '') ||
-                        b.tx.sourceRow - a.tx.sourceRow,
-                    )
-                    .slice(0, 6)"
+                  v-for="row in recentOverviewRows"
                   :key="row.tx.txId"
                   type="button"
                   @click="openTx(row.tx)"
                 >
-                  <span class="mini-icon">{{ row.tx.counterpartyName.slice(0, 1) || '账' }}</span><span
+                  <span class="mini-icon">{{
+                    store.ledger.settings.privacy ? '•' : row.tx.counterpartyName.slice(0, 1) || '账'
+                  }}</span
+                  ><span
                     class="mini-main"
                     ><strong>{{
                       store.ledger.settings.privacy
@@ -2125,7 +2145,7 @@ function openDrillTransaction(tx: Transaction) {
                   <div v-for="group in pendingMerchantGroups" :key="group.key" class="merchant-confirm-row">
                     <div>
                       <strong>{{ store.ledger.settings.privacy ? '••••' : group.key }}</strong><small
-                        >{{ group.count }} 笔 · {{ amount(group.amount) }}</small
+                        >{{ group.count }} 笔 · {{ amount(group.amount, classificationCurrency) }}</small
                       ><button
                         class="text-button"
                         type="button"
@@ -2425,7 +2445,9 @@ function openDrillTransaction(tx: Transaction) {
                   </thead>
                   <tbody>
                     <tr v-for="r in store.ledger.rules" :key="r.ruleId">
-                      <td>{{ r.field }} {{ r.operator }} {{ r.value }}</td>
+                      <td>
+                        {{ r.field }} {{ r.operator }} {{ store.ledger.settings.privacy ? '••••' : r.value }}
+                      </td>
                       <td>支出类别规则</td>
                       <td>
                         <select
@@ -2495,7 +2517,12 @@ function openDrillTransaction(tx: Transaction) {
               >
                 <strong>{{ link.type }}</strong><span
                   >{{ link.txIds.length }} 笔 · {{ new Date(link.createdAt).toLocaleString('zh-CN') }}</span
-                ><button class="text-button" type="button" @click="store.removeLink(link.linkId)">
+                ><button
+                  class="text-button"
+                  type="button"
+                  :disabled="actionSaving[link.linkId]"
+                  @click="saveAction(link.linkId, () => store.removeLink(link.linkId))"
+                >
                   解除关联
                 </button>
               </div>
@@ -2548,10 +2575,10 @@ function openDrillTransaction(tx: Transaction) {
                 ><button
                   class="primary"
                   type="button"
-                  :disabled="store.mode !== 'local'"
+                  :disabled="store.mode !== 'local' || restoringBackup"
                   @click="applyRestore"
                 >
-                  确认恢复（仅本地账本）
+                  {{ restoringBackup ? '正在恢复…' : '确认恢复（仅本地账本）' }}
                 </button>
               </div>
             </section>
@@ -2929,15 +2956,18 @@ function openDrillTransaction(tx: Transaction) {
                   correctionField === 'bookingDate' ? 'YYYY-MM-DD' : '按当前币种填写金额'
                 " /></label
             ><label>原因<input v-model="correctionReason" placeholder="例如：对照账单发现解析错误" /></label
-            ><button class="ghost" type="button" @click="saveCorrection">记录更正</button>
+            ><button class="ghost" type="button" :disabled="correctionSaving" @click="saveCorrection">
+              {{ correctionSaving ? '正在记录…' : '记录更正' }}
+            </button>
             <p v-if="correctionError" class="notice" role="status">{{ correctionError }}</p>
             <div
               v-for="item in store.ledger.corrections.filter((c) => c.txId === drawerTx?.txId)"
               :key="item.correctionId"
               class="correction-history"
             >
-              {{ item.at.slice(0, 16) }} · {{ item.field }}：{{ item.before }} → {{ item.after
-              }}<small>{{ item.reason }}</small>
+              {{ item.at.slice(0, 16) }} · {{ item.field }}：{{
+                store.ledger.settings.privacy ? '•••• → ••••' : `${item.before} → ${item.after}`
+              }}<small>{{ store.ledger.settings.privacy ? '••••' : item.reason }}</small>
             </div>
           </div>
           <details v-if="!store.ledger.settings.privacy">

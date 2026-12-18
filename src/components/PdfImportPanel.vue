@@ -43,6 +43,7 @@ type PdfResult = {
 type PdfMessage = {
   type: string
   id?: number
+  requestId?: number
   needsPassword?: boolean
   percent?: number
   text?: string
@@ -71,13 +72,14 @@ const progressText = ref('')
 const progressPercent = ref(0)
 const tally = ref({ ok: 0, failed: 0, review: 0, duplicate: 0, unknown: 0 })
 let serial = 0,
-  sourceEpoch = 0
+  sourceEpoch = 0,
+  workerRequestId = 0
 let pdfWorker: Worker | null = null
 let probeTimer: ReturnType<typeof setTimeout> | null = null
 let convertTimer: ReturnType<typeof setTimeout> | null = null
 let exportTimer: ReturnType<typeof setTimeout> | null = null
-let activeConversion: { batch: PdfEntry[]; outcomes: Map<number, string> } | null = null
-let activeExport: { current: PdfResult; epoch: number } | null = null
+let activeConversion: { requestId: number; batch: PdfEntry[]; outcomes: Map<number, string> } | null = null
+let activeExport: { requestId: number; current: PdfResult; epoch: number } | null = null
 const engineStatus = ref<'loading' | 'ready' | 'error'>('loading')
 const engineProgressText = ref('引擎加载中…')
 
@@ -89,9 +91,8 @@ function clearPendingProbes(detail = '密码预检未完成；可直接转换，
     entry.detail = detail
   }
 }
-function stopWorker() {
-  if (probeTimer) clearTimeout(probeTimer)
-  probeTimer = null
+function stopWorker(nextStatus: 'loading' | 'error' = 'loading') {
+  clearPendingProbes()
   if (convertTimer) clearTimeout(convertTimer)
   convertTimer = null
   if (exportTimer) clearTimeout(exportTimer)
@@ -102,6 +103,8 @@ function stopWorker() {
   activeExport = null
   busy.value = false
   exportingXlsx.value = false
+  engineStatus.value = nextStatus
+  if (nextStatus === 'loading') engineProgressText.value = '引擎待初始化'
 }
 const stages: Record<string, string> = {
   reading: '读取文件',
@@ -141,26 +144,30 @@ function ensurePdfWorker(): Worker {
     if (data.type === 'ready') {
       engineStatus.value = 'ready'
       engineProgressText.value = '引擎就绪'
-      for (const entry of entries.value) {
-        if (entry.needsPassword === 'unknown') {
-          entry.needsPassword = null
-          entry.detail = '正在检查密码要求…'
-          try {
-            worker.postMessage({ type: 'probe', id: entry.id, file: entry.file })
-          } catch {
-            entry.needsPassword = 'unknown'
-            entry.detail = '无法预检，转换时再次检查'
+      if (!activeConversion) {
+        let reprobed = false
+        for (const entry of entries.value) {
+          if (entry.needsPassword === 'unknown') {
+            entry.needsPassword = null
+            entry.detail = '正在检查密码要求…'
+            try {
+              worker.postMessage({ type: 'probe', id: entry.id, file: entry.file })
+              reprobed = true
+            } catch {
+              entry.needsPassword = 'unknown'
+              entry.detail = '无法预检，转换时再次检查'
+            }
           }
         }
+        if (reprobed && !probeTimer) probeTimer = setTimeout(() => clearPendingProbes(), 90000)
       }
       return
     }
     if (data.type === 'init_error') {
-      engineStatus.value = 'error'
       engineProgressText.value = '引擎加载失败'
       clearPendingProbes('PDF 解析引擎加载失败，请点击重试')
       message.value = data.error || 'PDF 解析模块加载失败，请点击重试。'
-      stopWorker()
+      stopWorker('error')
       return
     }
     if (data.type === 'probe_result' || data.type === 'probe_error') {
@@ -180,7 +187,12 @@ function ensurePdfWorker(): Worker {
       }
       return
     }
-    if (data.type === 'progress' && data.progress && activeConversion) {
+    if (
+      data.type === 'progress' &&
+      data.progress &&
+      activeConversion &&
+      (data.requestId === undefined || data.requestId === activeConversion.requestId)
+    ) {
       engineStatus.value = 'ready'
       armConversionTimeout(worker)
       const { batch, outcomes } = activeConversion
@@ -202,13 +214,23 @@ function ensurePdfWorker(): Worker {
         : 0
       return
     }
-    if (data.type === 'result' && data.result && activeConversion) {
+    if (
+      data.type === 'result' &&
+      data.result &&
+      activeConversion &&
+      (data.requestId === undefined || data.requestId === activeConversion.requestId)
+    ) {
       engineStatus.value = 'ready'
       const { batch, outcomes } = activeConversion
       finishResult(batch, outcomes, data.result)
       return
     }
-    if (data.type === 'xlsx' && data.bytes && activeExport) {
+    if (
+      data.type === 'xlsx' &&
+      data.bytes &&
+      activeExport &&
+      (data.requestId === undefined || data.requestId === activeExport.requestId)
+    ) {
       const { current, epoch } = activeExport
       stopExport()
       if (epoch === sourceEpoch) {
@@ -222,10 +244,10 @@ function ensurePdfWorker(): Worker {
       return
     }
     if (data.type === 'error' || data.type === 'cancelled') {
-      if (activeConversion) {
+      if (activeConversion && (data.requestId === undefined || data.requestId === activeConversion.requestId)) {
         stopConversion()
         message.value = data.error || '转换未完成，请重试。'
-      } else if (activeExport) {
+      } else if (activeExport && (data.requestId === undefined || data.requestId === activeExport.requestId)) {
         stopExport()
         message.value = data.error || 'XLSX生成失败，可重试'
       }
@@ -233,11 +255,11 @@ function ensurePdfWorker(): Worker {
   }
   worker.onerror = () => {
     if (pdfWorker !== worker) return
-    engineStatus.value = 'error'
+    engineProgressText.value = '引擎异常'
     clearPendingProbes('PDF 解析引擎异常，转换时将重试')
     if (activeConversion) message.value = 'PDF Worker 或 WASM 加载失败，请检查依赖或重试。'
     else if (activeExport) message.value = 'XLSX导出线程失败，可重试'
-    stopWorker()
+    stopWorker('error')
   }
   worker.onmessageerror = () => {
     if (pdfWorker !== worker) return
@@ -401,7 +423,8 @@ function startConversion() {
     message.value = '无法启动 PDF Worker，请检查依赖是否安装。'
     return
   }
-  activeConversion = { batch, outcomes }
+  const requestId = ++workerRequestId
+  activeConversion = { requestId, batch, outcomes }
   busy.value = true
   progressText.value =
     engineStatus.value === 'ready' ? '正在读取 PDF 文件…' : '正在加载 PDF 解析引擎（首次约 10 MB）…'
@@ -410,6 +433,7 @@ function startConversion() {
   try {
     worker.postMessage({
       type: 'convertCached',
+      requestId,
       id: 1,
       inputs: batch.map((entry) => ({
         id: entry.id,
@@ -455,13 +479,15 @@ function downloadXlsx() {
   exportingXlsx.value = true
   try {
     const worker = ensurePdfWorker()
-    activeExport = { current, epoch }
+    const requestId = ++workerRequestId
+    activeExport = { requestId, current, epoch }
     exportTimer = setTimeout(() => {
       message.value = 'XLSX生成超时，可重试'
       stopExport()
     }, 60000)
     worker.postMessage({
       type: 'export_xlsx',
+      requestId,
       rows: (current.cachedResults ?? []).map((cache) => cache.result.rows),
     })
   } catch {
@@ -519,7 +545,7 @@ async function sendToDatabase() {
       }
       if (outcome.status !== 'success') {
         total.status = outcome.status
-        if (outcome.status === 'cancelled') break
+        break
       }
     }
     total.message = `本次新增${total.added}笔，重复${total.duplicate}笔，跳过${total.skipped}行，错误${total.error}行；${total.status === 'success' ? '所选成功来源处理完成' : '仍有取消/失败来源，可重试未完成文件'}`

@@ -239,27 +239,34 @@ export const useLedgerStore = defineStore('ledger', () => {
   function retryRefundMatching() {
     startRefundMatching(refundBase.value)
   }
-  onScopeDispose(() => refundWorker?.terminate())
+  onScopeDispose(() => {
+    refundWorker?.terminate()
+    cloudStop?.()
+    cloudStop = null
+  })
   const refundState = computed(() => ({ index: refundBase.value.index, candidates: refundCandidates.value }))
   const analysisRows = computed(() => buildAnalysisRows(ledger.value, refundState.value.index))
   let deferredRefunds: Ledger['refundAllocations'] | null = null,
     deferredRefundLinks: Link[] | null = null
   const analytics = computed(() => aggregate(ledger.value, filter.value, refundCandidates.value))
   async function switchMode(next: 'guest' | 'demo' | 'local') {
-    if (importing.value || metadataTasks || annotationTasks.size || refundBusy.value)
+    if (busy.value || importing.value || metadataTasks || annotationTasks.size || refundBusy.value)
       throw new Error('有写入正在进行，请完成后切换账本')
-    session++
+    const currentSession = ++session
     sessionVersion.value = session
     deferredAnnotations = null
+    annotationAffected.clear()
+    annotationConfirmed.clear()
     busy.value = true
     error.value = ''
     try {
+      const loaded = next === 'local' ? await loadLocal() : next === 'demo' ? demoLedger() : emptyLedger()
+      if (session !== currentSession) return
       cloudStop?.()
       cloudStop = null
       cloudUid.value = ''
       cloudStatus.value = '未登录'
-      if (next === 'local') ledger.value = await loadLocal()
-      else ledger.value = next === 'demo' ? demoLedger() : emptyLedger()
+      ledger.value = loaded
       mode.value = next
       ledger.value.settings = reconcileOwnerIdentity(ledger.value.settings)
       localStorage.setItem('pfa-ledger-mode', next)
@@ -287,6 +294,8 @@ export const useLedgerStore = defineStore('ledger', () => {
     if (!preserveTaskSession) {
       session++
       sessionVersion.value = session
+      annotationAffected.clear()
+      annotationConfirmed.clear()
     }
     const cloudSession = ++cloudWatchGeneration
     deferredAnnotations = null
@@ -422,20 +431,34 @@ export const useLedgerStore = defineStore('ledger', () => {
     preview: ImportPreview,
     onProgress?: (completed: number, total: number) => void,
   ) {
-    if (ownerIdentitySaving.value || busy.value)
-      throw new Error('本人身份保存或账本切换正在进行，请完成后入库')
+    if (ownerIdentitySaving.value || busy.value || importing.value)
+      throw new Error('本人身份保存、账本切换或入库正在进行，请完成后重试')
     if (mode.value === 'demo') throw new Error('演示模式不接收真实流水，请切换本地账本')
     const startedSession = session
-    const batchId = await importBatchId(preview)
-    if (startedSession !== session) throw new Error('账本已切换，请重新预检')
+    importing.value = true
+    let batchId: string
+    try {
+      batchId = await importBatchId(preview)
+    } catch (err) {
+      importing.value = false
+      throw err
+    }
+    if (startedSession !== session) {
+      importing.value = false
+      throw new Error('账本已切换，请重新预检')
+    }
     preview = JSON.parse(JSON.stringify(preview)) as ImportPreview
     lastImportResult.value = null
     if (mode.value === 'cloud') {
-      if (!cloudUid.value) throw new Error('尚未登录云账本')
-      if (importing.value) throw new Error('已有入库任务正在执行')
+      if (!cloudUid.value) {
+        importing.value = false
+        throw new Error('尚未登录云账本')
+      }
       const { commitCloudImport, loadCloud } = await import('../repositories/cloud')
-      if (importing.value || mode.value !== 'cloud') throw new Error('账本已切换或已有任务，请重试')
-      importing.value = true
+      if (startedSession !== session || mode.value !== 'cloud' || !cloudUid.value) {
+        importing.value = false
+        throw new Error('账本已切换或已登出，请重试')
+      }
       const uid = cloudUid.value
       cloudStop?.()
       cloudStop = null
@@ -461,7 +484,6 @@ export const useLedgerStore = defineStore('ledger', () => {
       try {
         if (mode.value === 'cloud' && cloudUid.value === uid) {
           const refreshed = await loadCloud(uid)
-          importing.value = false
           if (mode.value === 'cloud' && cloudUid.value === uid) await enterCloud(uid, refreshed, true)
         }
       } catch (error) {
@@ -476,18 +498,19 @@ export const useLedgerStore = defineStore('ledger', () => {
       return count
     }
 
-    const selected = preview.rows.filter((r) => r.tx && r.decision === 'keep')
-    const duplicates = preview.rows.filter((row) => row.tx && row.status === 'duplicate')
-    if (!selected.length && !duplicates.length) throw new Error('没有可导入的交易')
-    const next = JSON.parse(JSON.stringify(ledger.value)) as Ledger
-    const sourceIds = new Map(
-      await Promise.all(
-        preview.rows
-          .filter((row) => row.tx)
-          .map(async (row) => [row.sourceRow, await sourceTransactionId(preview, row)] as const),
-      ),
-    )
-    if (startedSession !== session) throw new Error('账本已切换，请重新预检')
+    try {
+      const selected = preview.rows.filter((r) => r.tx && r.decision === 'keep')
+      const duplicates = preview.rows.filter((row) => row.tx && row.status === 'duplicate')
+      if (!selected.length && !duplicates.length) throw new Error('没有可导入的交易')
+      const next = JSON.parse(JSON.stringify(ledger.value)) as Ledger
+      const sourceIds = new Map(
+        await Promise.all(
+          preview.rows
+            .filter((row) => row.tx)
+            .map(async (row) => [row.sourceRow, await sourceTransactionId(preview, row)] as const),
+        ),
+      )
+      if (startedSession !== session) throw new Error('账本已切换，请重新预检')
     for (const account of preview.accounts)
       if (selected.some((r) => r.tx?.accountId === account.accountId)) next.accounts.push(account)
     for (const binding of preview.bindings) {
@@ -560,21 +583,19 @@ export const useLedgerStore = defineStore('ledger', () => {
       createdAt: new Date().toISOString(),
       schemaVersion: SCHEMA_VERSION,
     })
-    importing.value = true
-    try {
       await setLedger(next)
+      lastImportResult.value = {
+        status: 'success',
+        added: addedRows.length,
+        duplicate: duplicates.length + sourceDuplicates,
+        skipped: preview.rows.filter((row) => row.decision === 'skip' && row.status !== 'duplicate').length,
+        error: preview.rows.filter((row) => row.status === 'error').length,
+        message: '本次实际入库结果',
+      }
+      return addedRows.length
     } finally {
       importing.value = false
     }
-    lastImportResult.value = {
-      status: 'success',
-      added: addedRows.length,
-      duplicate: duplicates.length + sourceDuplicates,
-      skipped: preview.rows.filter((row) => row.decision === 'skip' && row.status !== 'duplicate').length,
-      error: preview.rows.filter((row) => row.status === 'error').length,
-      message: '本次实际入库结果',
-    }
-    return addedRows.length
   }
   async function updateAnnotation(
     txId: string,
@@ -1353,23 +1374,47 @@ export const useLedgerStore = defineStore('ledger', () => {
   async function removeBatch(id: string, onProgress?: (done: number, total: number) => void) {
     if (mode.value === 'demo') throw new Error('演示账本不能撤销批次')
     if (mode.value === 'cloud') {
-      if (importing.value || annotationTasks.size || refundBusy.value || metadataTasks)
+      if (
+        busy.value ||
+        importing.value ||
+        ownerIdentitySaving.value ||
+        annotationTasks.size ||
+        refundBusy.value ||
+        metadataTasks
+      )
         throw new Error('有进行中的写入，请完成后撤销批次')
       const uid = cloudUid.value
-      const { removeCloudBatch, loadCloud } = await import('../repositories/cloud')
-      importing.value = true
       const startedSession = session
+      importing.value = true
+      let result: { removed: number; retained: number } | undefined
+      let failure: unknown
       try {
-        return await removeCloudBatch(uid, id, onProgress)
-      } finally {
+        const { removeCloudBatch, loadCloud } = await import('../repositories/cloud')
+        if (session !== startedSession || mode.value !== 'cloud' || cloudUid.value !== uid)
+          throw new Error('账本已切换，请重试')
         try {
-          const refreshed = await loadCloud(uid)
-          if (session === startedSession && mode.value === 'cloud' && cloudUid.value === uid)
-            await enterCloud(uid, refreshed, true)
-        } finally {
-          importing.value = false
+          result = await removeCloudBatch(uid, id, onProgress)
+        } catch (err) {
+          failure = err
         }
+        try {
+          if (session === startedSession && mode.value === 'cloud' && cloudUid.value === uid) {
+            const refreshed = await loadCloud(uid)
+            if (session === startedSession && mode.value === 'cloud' && cloudUid.value === uid)
+              await enterCloud(uid, refreshed, true)
+          }
+        } catch (err) {
+          cloudStatus.value = '撤销后刷新失败，请重连核对实际结果'
+          if (!failure)
+            failure = new Error(
+              `批次撤销可能已完成，但刷新失败，请重连核对：${err instanceof Error ? err.message : '网络异常'}`,
+            )
+        }
+      } finally {
+        importing.value = false
       }
+      if (failure) throw failure
+      return result!
     }
     const next = JSON.parse(JSON.stringify(ledger.value)) as Ledger
     const affected = next.transactions.filter((t) => t.batchIds.includes(id))
@@ -1379,6 +1424,9 @@ export const useLedgerStore = defineStore('ledger', () => {
       .map((t) => ({ ...t, batchIds: t.batchIds.filter((b) => b !== id) }))
     next.annotations = next.annotations.filter((a) => !ids.has(a.txId))
     next.links = next.links.filter((l) => !l.txIds.some((x) => ids.has(x)))
+    next.refundAllocations = (next.refundAllocations ?? []).filter(
+      (a) => !ids.has(a.refundTxId) && !ids.has(a.purchaseTxId),
+    )
     next.corrections = next.corrections.filter((c) => !ids.has(c.txId))
     next.batches = next.batches.filter((b) => b.batchId !== id)
     await setLedger(next)

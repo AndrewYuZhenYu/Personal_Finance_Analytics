@@ -154,11 +154,12 @@ try {
       return
     }
     if (event.data.type === 'export_xlsx') {
+      const requestId = event.data.requestId
       try {
         const merged = finish(event.data.rows as unknown[][], newReport(), event.data.rows.length)
-        scope.postMessage({ type: 'xlsx', bytes: makeXlsx(merged.rows) })
+        scope.postMessage({ type: 'xlsx', requestId, bytes: makeXlsx(merged.rows) })
       } catch {
-        scope.postMessage({ type: 'error', error: 'XLSX生成失败' })
+        scope.postMessage({ type: 'error', requestId, error: 'XLSX生成失败' })
       }
       return
     }
@@ -178,8 +179,9 @@ try {
       originalHandler?.(event)
       return
     }
+    const requestId = event.data.requestId
     if (converting) {
-      scope.postMessage({ type: 'error', error: '转换任务正在执行' })
+      scope.postMessage({ type: 'error', requestId, error: '转换任务正在执行' })
       return
     }
     converting = true
@@ -219,6 +221,7 @@ try {
           report.exact_file_duplicates.push({ skipped: input.file.name, kept: hashes.get(digest) })
           scope.postMessage({
             type: 'progress',
+            requestId,
             progress: { index, name: input.file.name, stage: 'duplicate', page: 0, pages: 0 },
           })
           continue
@@ -228,11 +231,12 @@ try {
           (await convertBankPdfs([{ name: input.file.name, bytes: bytes!, password: input.password }], {
             xlsx: false,
             onProgress: (progress) =>
-              scope.postMessage({ type: 'progress', progress: { ...progress, index } }),
+              scope.postMessage({ type: 'progress', requestId, progress: { ...progress, index } }),
           }))
         if (input.cached)
           scope.postMessage({
             type: 'progress',
+            requestId,
             progress: {
               index,
               name: input.file.name,
@@ -281,6 +285,7 @@ try {
       const xlsx = null
       scope.postMessage({
         type: 'result',
+        requestId,
         result: {
           report: result.report,
           requiresReview: result.requiresReview,
@@ -293,6 +298,7 @@ try {
       console.error('[bank-pdf.worker] convertCached failed:', err)
       scope.postMessage({
         type: 'error',
+        requestId,
         error: `转换或结果组装失败（${err instanceof Error ? err.message : '未知错误'}），请重试；已完成结果保留`,
       })
     } finally {

@@ -58,20 +58,36 @@ async function connect() {
   }
 }
 async function resetPassword() {
+  if (busy.value) return
+  busy.value = true
   error.value = ''
   try {
     await resetCloudPassword(email.value)
     status.value = '密码重置邮件已发送，请查收邮箱'
   } catch (e) {
     error.value = describeError(e)
+  } finally {
+    busy.value = false
   }
 }
 async function disconnect() {
-  if (store.importing) { error.value = '入库进行中，请完成后退出'; return }
-  await logoutCloud()
-  uid.value = ''
-  status.value = '未登录'
-  await store.switchMode(import.meta.env.PROD ? 'guest' : 'local')
+  if (busy.value) return
+  if (store.importing) {
+    error.value = '入库进行中，请完成后退出'
+    return
+  }
+  busy.value = true
+  error.value = ''
+  try {
+    await logoutCloud()
+    uid.value = ''
+    status.value = '未登录'
+    await store.switchMode(import.meta.env.PROD ? 'guest' : 'local')
+  } catch (e) {
+    error.value = describeError(e)
+  } finally {
+    busy.value = false
+  }
 }
 </script>
 <template>
@@ -115,7 +131,13 @@ async function disconnect() {
           @click="resetPassword"
         >
           重置密码</button
-        ><button v-if="uid || store.cloudUid" class="ghost" type="button" @click="disconnect">
+        ><button
+          v-if="uid || store.cloudUid"
+          class="ghost"
+          type="button"
+          :disabled="busy || store.importing"
+          @click="disconnect"
+        >
           退出登录
         </button>
       </div>
@@ -128,6 +150,6 @@ async function disconnect() {
         {{ error || store.error }}
       </p></template
     >
-    <div v-if="firebaseConfigured && store.mode === 'cloud'" class="cloud-details"><p>已连接云账本 · {{ store.cloudStatus }}</p><p>设备缓存选项仅保存在本机，改变后需关闭所有本网站标签并重新打开；退出登录不会擦除已启用的持久缓存。</p><button class="ghost" type="button" :disabled="busy || store.importing" @click="async () => { busy = true; try { await store.reconnectCloud() } catch (e) { error = describeError(e) } finally { busy = false } }">重新连接</button><p v-if="error" role="alert">{{ error }}</p><p>上次确认同步：{{ store.cloudLastSync || '尚无' }}</p><button class="ghost" type="button" :disabled="store.importing" @click="disconnect">退出登录</button></div>
+    <div v-if="firebaseConfigured && store.mode === 'cloud'" class="cloud-details"><p>已连接云账本 · {{ store.cloudStatus }}</p><p>设备缓存选项仅保存在本机，改变后需关闭所有本网站标签并重新打开；退出登录不会擦除已启用的持久缓存。</p><button class="ghost" type="button" :disabled="busy || store.importing" @click="async () => { busy = true; try { await store.reconnectCloud() } catch (e) { error = describeError(e) } finally { busy = false } }">重新连接</button><p v-if="error" role="alert">{{ error }}</p><p>上次确认同步：{{ store.cloudLastSync || '尚无' }}</p><button class="ghost" type="button" :disabled="busy || store.importing" @click="disconnect">退出登录</button></div>
   </section>
 </template>

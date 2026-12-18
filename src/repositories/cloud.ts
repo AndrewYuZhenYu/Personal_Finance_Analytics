@@ -688,25 +688,25 @@ export async function updateCloudAnnotations(
         const refs = chunk.map((change) => doc(db, 'users', uid, 'annotations', change.next.txId))
         const snapshots = await Promise.all(refs.map((ref) => transaction.get(ref)))
         const changedCategories = [
-          ...new Set(
+          ...new Map(
             chunk
               .filter(
                 (change, index) =>
                   change.next.categoryId && snapshots[index]!.data()?.categoryId !== change.next.categoryId,
               )
-              .map((change) => change.next.categoryId!),
-          ),
+              .map((change) => [change.next.categoryId!, change.next.nature] as const),
+          ).entries(),
         ]
         const categories = await Promise.all(
-          changedCategories.map((id) => transaction.get(doc(db, 'users', uid, 'categories', id))),
+          changedCategories.map(([id]) => transaction.get(doc(db, 'users', uid, 'categories', id))),
         )
         if (
-          categories.some(
-            (snapshot) =>
-              !snapshot.exists() || snapshot.data()?.kind !== 'expense' || snapshot.data()?.archived,
-          )
+          categories.some((snapshot, index) => {
+            const expectedKind = changedCategories[index]![1] === 'income' ? 'income' : 'expense'
+            return !snapshot.exists() || snapshot.data()?.kind !== expectedKind || snapshot.data()?.archived
+          })
         )
-          throw new Error('目标支出类别已不存在或已归档，请重新选择')
+          throw new Error('目标类别已不存在或已归档，请重新选择')
         const succeeded: string[] = [],
           conflicts: string[] = []
         chunk.forEach((change, index) => {
@@ -763,17 +763,43 @@ export async function removeCloudBatch(
   // An interrupted operation remains revoking and is safe to call again.
   let removed = 0,
     retained = 0
-  const [records, allBatches, allFingerprints, allLinks] = await Promise.all([
+  const [records, allBatches, allFingerprints, allLinks, allRefundAllocations] = await Promise.all([
     getDocsFromServer(query(root(uid, 'transactions'), where('batchIds', 'array-contains', batchId))),
     getDocsFromServer(root(uid, 'importBatches')),
     getDocsFromServer(root(uid, 'fingerprints')),
     getDocsFromServer(root(uid, 'links')),
+    getDocsFromServer(root(uid, 'refundAllocations')),
   ])
   const validBatchIds = new Set(
     allBatches.docs
       .filter((item) => item.id !== batchId && !['failed', 'revoking'].includes(item.data().status))
       .map((item) => item.id),
   )
+  const removedTxIds = new Set(
+    records.docs
+      .filter((record) => {
+        const ids = ((record.data().batchIds as string[] | undefined) ?? []).filter((id) => id !== batchId)
+        return !ids.some((id) => validBatchIds.has(id))
+      })
+      .map((record) => record.id),
+  )
+  const orphanedRefunds = allRefundAllocations.docs
+    .filter((item) => {
+      const data = item.data()
+      return (
+        data.status === 'confirmed' &&
+        (removedTxIds.has(String(data.refundTxId ?? '')) || removedTxIds.has(String(data.purchaseTxId ?? '')))
+      )
+    })
+    .map((item) => ({
+      refundTxId: String(item.data().refundTxId),
+      status: 'revoked' as const,
+      evidence: '撤销批次时自动解除退款关联',
+    }))
+  if (orphanedRefunds.length) {
+    const { saveRefundChanges } = await import('./refunds')
+    await saveRefundChanges(uid, orphanedRefunds)
+  }
   const fingerprintsByTx = new Map<string, (typeof allFingerprints.docs)[number][]>()
   for (const fp of allFingerprints.docs) {
     const txId = String(fp.data().txId ?? '')

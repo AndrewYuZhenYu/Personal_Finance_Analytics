@@ -51,6 +51,9 @@ const previewPages = computed(() => Math.max(1, Math.ceil(visibleRows.value.leng
 watch(previewStatus, () => {
   previewPage.value = 1
 })
+watch(previewPages, (pages) => {
+  if (previewPage.value > pages) previewPage.value = pages
+})
 function validateCloudRows(prepared: ImportPreview) {
   if (store.mode !== 'cloud') return prepared
   for (const row of prepared.rows) {
@@ -71,8 +74,15 @@ function validateCloudRows(prepared: ImportPreview) {
   }
   return prepared
 }
+const txCountByAccount = computed(() => {
+  const counts = new Map<string, number>()
+  for (const tx of store.ledger.transactions) {
+    counts.set(tx.accountId, (counts.get(tx.accountId) ?? 0) + 1)
+  }
+  return counts
+})
 function accountOptionLabel(existing: { accountId: string; bankName: string; displayName: string }) {
-  const count = store.ledger.transactions.filter((tx) => tx.accountId === existing.accountId).length
+  const count = txCountByAccount.value.get(existing.accountId) ?? 0
   const sameName =
     store.ledger.accounts.filter(
       (a) =>

@@ -902,8 +902,18 @@ function rawChartDataset(id: string, analytics: Analytics, ledger: Ledger, filte
         )
         .map((a) => a.accountId)
       const rows = dates.flatMap((date) => {
+        const coveredAll = ids.every((id) =>
+          ledger.coverage.some(
+            (c) =>
+              c.confirmed &&
+              c.accountId === id &&
+              c.currency === filter.currency &&
+              c.startDate <= date &&
+              c.endDate >= date,
+          ),
+        )
         const observations = ids.map((id) => carried.get(id)?.get(date))
-        return ids.length && observations.every((item) => item?.value != null)
+        return ids.length && coveredAll && observations.every((item) => item?.value != null)
           ? [
               {
                 label: date,

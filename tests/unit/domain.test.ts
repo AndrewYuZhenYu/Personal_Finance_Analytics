@@ -108,6 +108,19 @@ function sample(): { ledger: Ledger; filter: DateFilter } {
     revision: 1,
     createdAt: '2026-01-05',
   })
+  ledger.batches = [
+    {
+      batchId: 'sample',
+      fileHash: '0'.repeat(64),
+      status: 'complete',
+      count: ledger.transactions.length,
+      duplicateCount: 0,
+      suspectedCount: 0,
+      skippedCount: 0,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      schemaVersion: 1,
+    },
+  ]
   ledger.coverage = accounts.map((a) => ({
     coverageId: a.accountId,
     accountId: a.accountId,
@@ -413,6 +426,7 @@ describe('关联与余额核对', () => {
   it('部分退款和余额差异保持可核对', () => {
     const { ledger } = sample()
     ledger.links = []
+    ledger.transactions[1].counterpartyName = '特定餐饮商户'
     ledger.transactions[6].summary = '快捷退款'
     ledger.transactions[6].counterpartyName = ledger.transactions[1].counterpartyName
     expect(refundCandidates(ledger).some((x) => x.refund.txId === 'tx-6')).toBe(true)
