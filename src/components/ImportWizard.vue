@@ -10,6 +10,7 @@ import {
   bindPreviewAccount,
   attachAccountDigests,
   buildImportPreview,
+  normalizeBank,
   type ImportResult,
   type StandardRecord,
   type ImportPreview,
@@ -69,6 +70,18 @@ function validateCloudRows(prepared: ImportPreview) {
     }
   }
   return prepared
+}
+function accountOptionLabel(existing: { accountId: string; bankName: string; displayName: string }) {
+  const count = store.ledger.transactions.filter((tx) => tx.accountId === existing.accountId).length
+  const sameName =
+    store.ledger.accounts.filter(
+      (a) =>
+        normalizeBank(a.bankName) === normalizeBank(existing.bankName) &&
+        a.displayName === existing.displayName,
+    ).length > 1
+  return sameName
+    ? `${existing.displayName}（${count} 笔 · ${existing.accountId.slice(0, 4)}）`
+    : `${existing.displayName}（${count} 笔）`
 }
 function bindAccount(id: string) {
   if (committing.value || loading.value) return
@@ -681,11 +694,13 @@ async function commit() {
             ><select v-model="bindingTargets[account.accountId]">
               <option value="">保留为新账户</option>
               <option
-                v-for="existing in store.ledger.accounts.filter((a) => a.bankName === account.bankName)"
+                v-for="existing in store.ledger.accounts.filter(
+                  (a) => normalizeBank(a.bankName) === normalizeBank(account.bankName),
+                )"
                 :key="existing.accountId"
                 :value="existing.accountId"
               >
-                {{ existing.displayName }}
+                {{ accountOptionLabel(existing) }}
               </option></select
             ><button type="button" @click="bindAccount(account.accountId)">
               {{ bindingTargets[account.accountId] ? '确认绑定已有账户' : '明确保留新账户' }}

@@ -208,24 +208,49 @@ export async function readWorkbook(
   await workbook.xlsx.load(data)
   return { workbook, fileHash }
 }
-export function accountIdFor(bank: string, key: string, accounts: Account[]): string | null {
+export function extractAccountTail(value: string): string {
+  const normalized = normalizeAccountKey(value)
+  const tailMatch = normalized.match(/尾号([0-9A-Z]{4})/)
+  if (tailMatch) return tailMatch[1]!
+  return normalized.length >= 4 ? normalized.slice(-4) : normalized
+}
+function pickUniqueActiveAccount(
+  candidates: Account[],
+  transactions?: ImportContext['transactions'],
+): Account | null {
+  if (candidates.length === 1) return candidates[0]!
+  if (candidates.length <= 1 || !transactions?.length) return null
+  const active = candidates.filter((account) =>
+    transactions.some((tx) => tx.accountId === account.accountId),
+  )
+  return active.length === 1 ? active[0]! : null
+}
+export function accountIdFor(
+  bank: string,
+  key: string,
+  accounts: Account[],
+  transactions?: ImportContext['transactions'],
+): string | null {
   const bankName = normalizeBank(bank)
   const source = normalizeAccountKey(key)
   const sameBank = accounts.filter((account) => normalizeBank(account.bankName) === bankName)
   const exact = sameBank.filter((account) =>
     account.sourceAccountKeys.some((value) => normalizeAccountKey(value) === source),
   )
-  if (exact.length === 1) return exact[0].accountId
-  if (exact.length > 1 || source.length < 4) return null
-  const suffix = source.slice(-4)
+  if (exact.length >= 1) return pickUniqueActiveAccount(exact, transactions)?.accountId ?? null
+  const tail = extractAccountTail(key)
+  if (tail.length < 4) return null
   const suffixMatches = sameBank.filter((account) =>
     account.sourceAccountKeys.some((value) => {
       if (value.startsWith('sha256:')) return false
       const normalized = normalizeAccountKey(value)
-      return normalized.length >= 4 && (normalized.endsWith(suffix) || source.endsWith(normalized))
+      return (
+        normalized.length >= 4 &&
+        (extractAccountTail(value) === tail || normalized.endsWith(tail) || source.endsWith(normalized))
+      )
     }),
   )
-  return suffixMatches.length === 1 ? suffixMatches[0].accountId : null
+  return pickUniqueActiveAccount(suffixMatches, transactions)?.accountId ?? null
 }
 export function transactionFingerprint(tx: Transaction): string {
   const norm = (s: string) => s.normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase()
@@ -437,14 +462,14 @@ export function buildImportPreview(
           : parseMoney(balanceRaw, currency)
       const bookingDate = parseBusinessDate(get('记账日期'), date1904)
       const time = normalizeTransactionTime(get('交易时间'))
-      let accountId = accountIdFor(bank, key, accounts)
+      let accountId = accountIdFor(bank, key, accounts, ledger.transactions)
       if (!accountId) {
         accountId = crypto.randomUUID()
         accounts.push({
           accountId,
           bankName: bank,
           sourceAccountKeys: [key],
-          displayName: `${bank} · ${key.slice(-4)}`,
+          displayName: `${bank} · ${extractAccountTail(key) || key.slice(-4)}`,
           accountType: 'bank',
           ownerType: 'self',
           active: true,
@@ -553,11 +578,12 @@ export async function attachAccountDigests(
         normalizeBank(account.bankName) === normalizeBank(row.account!.bankName) &&
         account.sourceAccountKeys.includes(digest!),
     )
-    if (matches.length > 1) {
+    const picked = pickUniqueActiveAccount(matches, ledger.transactions)
+    if (matches.length > 1 && !picked) {
       preview.headerWarnings.push('账户摘要标识存在多个匹配，请明确绑定')
       continue
     }
-    const target = matches[0] ?? row.account
+    const target = picked ?? matches[0] ?? row.account
     if (target.accountId !== row.tx.accountId) {
       row.tx.accountId = target.accountId
       row.account = target
