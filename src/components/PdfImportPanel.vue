@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref, watch, nextTick, markRaw } from 'vue'
+import { Upload } from 'lucide-vue-next'
 import { type ImportResult, type StandardRecord } from '../domain/import'
 import { useLedgerStore } from '../stores/ledger'
 
@@ -58,6 +59,7 @@ const entries = ref<PdfEntry[]>([])
 const importing = ref(false),
   importOutcome = ref<ImportResult | null>(null)
 const busy = ref(false)
+const dragging = ref(false)
 const autoImport = ref(false)
 const reviewConfirmed = ref(false)
 const result = ref<PdfResult | null>(null)
@@ -170,6 +172,7 @@ function selectFiles(event: Event) {
   input.value = ''
 }
 function dropFiles(event: DragEvent) {
+  dragging.value = false
   if (event.dataTransfer?.files) addFiles(event.dataTransfer.files)
 }
 function removeFile(id: number) {
@@ -500,18 +503,29 @@ onBeforeUnmount(() => {
     <div v-if="store.mode === 'demo'" class="notice">
       演示模式可转换和下载；入库前请切换为本地账本或云账本。
     </div>
-    <div class="upload-zone pdf-drop-zone" @dragover.prevent @drop.prevent="dropFiles">
+    <div
+      class="upload-zone pdf-drop-zone"
+      :class="{ 'is-dragging': dragging }"
+      @dragenter.prevent="dragging = true"
+      @dragover.prevent="dragging = true"
+      @dragleave.self="dragging = false"
+      @drop.prevent="dropFiles"
+    >
       <div class="upload-symbol">PDF</div>
       <h3>拖入多份 PDF，或多次选择追加</h3>
       <p>每份最多 50 MiB、1000 页；加密文件会单独提示密码。</p>
-      <input
-        aria-label="选择 PDF 文件"
-        type="file"
-        accept=".pdf,application/pdf"
-        multiple
-        :disabled="busy || importing"
-        @change="selectFiles"
-      />
+      <label class="file-button" :class="{ 'is-disabled': busy || importing }">
+        <Upload :size="15" />
+        选择 PDF 文件
+        <input
+          aria-label="选择 PDF 文件"
+          type="file"
+          accept=".pdf,application/pdf"
+          multiple
+          :disabled="busy || importing"
+          @change="selectFiles"
+        />
+      </label>
     </div>
     <div v-if="entries.length" class="pdf-queue">
       <div v-for="entry in entries" :key="entry.id" class="pdf-entry">

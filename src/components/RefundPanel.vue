@@ -134,7 +134,8 @@ function confirmHigh() {
     <h2>退款核对</h2>
     <p v-if="store.refundMatching" role="status">正在后台分析退款候选；已确认抵扣金额可正常使用。</p>
     <p v-if="store.refundMatchError" class="notice warning">
-      {{ store.refundMatchError }}<button @click="store.retryRefundMatching">重试候选分析</button>
+      {{ store.refundMatchError }}
+      <button class="ghost" type="button" @click="store.retryRefundMatching">重试候选分析</button>
     </p>
     <p>
       默认按原消费日期、原支付账户回溯，含截至当前已确认退款。候选不会自行抵扣；原始银行流水和余额不改。缺原单或不确定的退款保留待核对。
@@ -148,6 +149,8 @@ function confirmHigh() {
           {{ value }}
         </option></select
       ><input v-model="search" placeholder="搜索退款日期、商户或摘要" :disabled="store.refundBusy" /><button
+        class="primary"
+        type="button"
         :disabled="store.refundBusy"
         @click="confirmHigh"
       >
@@ -178,37 +181,43 @@ function confirmHigh() {
         · 候选 {{ candidate.totalCandidates }} 笔
       </p>
       <p>{{ store.ledger.settings.privacy ? '••••' : candidate.evidence.join('；') }}</p>
-      <select v-model="selectedPurchase[candidate.refund.txId]" :disabled="store.refundBusy">
-        <option value="">选择原支付</option>
-        <option v-for="purchase in candidate.purchases" :key="purchase.txId" :value="purchase.txId">
-          {{ label(purchase.txId) }}
-        </option></select
-      ><input
-        v-model="evidence[candidate.refund.txId]"
-        maxlength="300"
-        placeholder="核对依据/跨卡、商户变化等人工理由"
-        :disabled="store.refundBusy"
-      /><button
-        :disabled="store.refundBusy"
-        @click="
-          confirm(
-            candidate.refund.txId,
-            selectedPurchase[candidate.refund.txId] ||
-              (candidate.confidence === 'high' ? (candidate.purchases[0]?.txId ?? '') : ''),
-            evidence[candidate.refund.txId] || candidate.evidence.join('；'),
-            candidate.confidence === 'high',
-          )
-        "
-      >
-        确认退款抵扣</button
-      ><button
-        :disabled="store.refundBusy"
-        @click="
-          save([{ refundTxId: candidate.refund.txId, status: 'rejected', evidence: '用户否决退款候选' }])
-        "
-      >
-        否决此退款候选
-      </button>
+      <div class="button-row">
+        <select v-model="selectedPurchase[candidate.refund.txId]" :disabled="store.refundBusy">
+          <option value="">选择原支付</option>
+          <option v-for="purchase in candidate.purchases" :key="purchase.txId" :value="purchase.txId">
+            {{ label(purchase.txId) }}
+          </option></select
+        ><input
+          v-model="evidence[candidate.refund.txId]"
+          maxlength="300"
+          placeholder="核对依据/跨卡、商户变化等人工理由"
+          :disabled="store.refundBusy"
+        /><button
+          class="primary"
+          type="button"
+          :disabled="store.refundBusy"
+          @click="
+            confirm(
+              candidate.refund.txId,
+              selectedPurchase[candidate.refund.txId] ||
+                (candidate.confidence === 'high' ? (candidate.purchases[0]?.txId ?? '') : ''),
+              evidence[candidate.refund.txId] || candidate.evidence.join('；'),
+              candidate.confidence === 'high',
+            )
+          "
+        >
+          确认退款抵扣</button
+        ><button
+          class="ghost"
+          type="button"
+          :disabled="store.refundBusy"
+          @click="
+            save([{ refundTxId: candidate.refund.txId, status: 'rejected', evidence: '用户否决退款候选' }])
+          "
+        >
+          否决此退款候选
+        </button>
+      </div>
     </div>
     <div class="pagination">
       <button :disabled="page <= 1" @click="page--">上一页</button
@@ -218,44 +227,58 @@ function confirmHigh() {
     <details>
       <summary>人工搜索原支付（跨卡、缺商户、未识别退款）</summary>
       <p>先搜索退款，再搜索原支付；明确选择两端并填写理由，不能跨币种或超额。</p>
-      <select v-model="manualRefund" :disabled="store.refundBusy">
-        <option value="">选择正向退款流水</option>
-        <option
-          v-for="row in positiveRows.slice((positivePage - 1) * 50, positivePage * 50)"
-          :key="row.tx.txId"
-          :value="row.tx.txId"
+      <div class="button-row">
+        <select v-model="manualRefund" :disabled="store.refundBusy">
+          <option value="">选择正向退款流水</option>
+          <option
+            v-for="row in positiveRows.slice((positivePage - 1) * 50, positivePage * 50)"
+            :key="row.tx.txId"
+            :value="row.tx.txId"
+          >
+            {{ label(row.tx.txId) }}
+          </option></select
+        ><button class="ghost" type="button" :disabled="positivePage <= 1" @click="positivePage--">退款上一页</button
+        ><span>{{ positivePage }} / {{ Math.max(1, Math.ceil(positiveRows.length / 50)) }}</span
+        ><button class="ghost" type="button" :disabled="positivePage * 50 >= positiveRows.length" @click="positivePage++">
+          退款下一页
+        </button>
+      </div>
+      <div class="button-row" style="margin-top: 8px">
+        <input v-model="purchaseSearch" placeholder="搜索原支付日期/商户/摘要" /><select
+          v-model="manualPurchase"
+          :disabled="store.refundBusy"
         >
-          {{ label(row.tx.txId) }}
-        </option></select
-      ><button :disabled="positivePage <= 1" @click="positivePage--">退款上一页</button
-      ><span>{{ positivePage }} / {{ Math.max(1, Math.ceil(positiveRows.length / 50)) }}</span
-      ><button :disabled="positivePage * 50 >= positiveRows.length" @click="positivePage++">退款下一页</button
-      ><input v-model="purchaseSearch" placeholder="搜索原支付日期/商户/摘要" /><select
-        v-model="manualPurchase"
-        :disabled="store.refundBusy"
-      >
-        <option value="">选择原支付</option>
-        <option
-          v-for="row in purchases.slice((manualPage - 1) * 50, manualPage * 50)"
-          :key="row.tx.txId"
-          :value="row.tx.txId"
+          <option value="">选择原支付</option>
+          <option
+            v-for="row in purchases.slice((manualPage - 1) * 50, manualPage * 50)"
+            :key="row.tx.txId"
+            :value="row.tx.txId"
+          >
+            {{ label(row.tx.txId) }}
+          </option></select
+        ><button class="ghost" type="button" :disabled="manualPage <= 1" @click="manualPage--">原支付上一页</button
+        ><span>{{ manualPage }} / {{ Math.max(1, Math.ceil(purchases.length / 50)) }}</span
+        ><button class="ghost" type="button" :disabled="manualPage * 50 >= purchases.length" @click="manualPage++">
+          原支付下一页
+        </button>
+      </div>
+      <div class="button-row" style="margin-top: 8px">
+        <input v-model="manualEvidence" maxlength="300" placeholder="必填：人工核对理由" /><button
+          class="primary"
+          type="button"
+          :disabled="store.refundBusy || manualEvidence.trim().length < 3"
+          @click="confirm(manualRefund, manualPurchase, manualEvidence)"
         >
-          {{ label(row.tx.txId) }}
-        </option></select
-      ><button :disabled="manualPage <= 1" @click="manualPage--">原支付上一页</button
-      ><span>{{ manualPage }} / {{ Math.max(1, Math.ceil(purchases.length / 50)) }}</span
-      ><button :disabled="manualPage * 50 >= purchases.length" @click="manualPage++">原支付下一页</button
-      ><input v-model="manualEvidence" maxlength="300" placeholder="必填：人工核对理由" /><button
-        :disabled="store.refundBusy || manualEvidence.trim().length < 3"
-        @click="confirm(manualRefund, manualPurchase, manualEvidence)"
-      >
-        人工确认
-      </button>
+          人工确认
+        </button>
+      </div>
     </details>
     <h3>已冲销</h3>
-    <button :disabled="confirmedPage <= 1" @click="confirmedPage--">上一页</button
-    ><span>{{ confirmedPage }} / {{ Math.max(1, Math.ceil(confirmed.length / 50)) }}</span
-    ><button :disabled="confirmedPage * 50 >= confirmed.length" @click="confirmedPage++">下一页</button>
+    <div class="pagination">
+      <button type="button" :disabled="confirmedPage <= 1" @click="confirmedPage--">上一页</button
+      ><span>{{ confirmedPage }} / {{ Math.max(1, Math.ceil(confirmed.length / 50)) }}</span
+      ><button type="button" :disabled="confirmedPage * 50 >= confirmed.length" @click="confirmedPage++">下一页</button>
+    </div>
     <div
       v-for="allocation in confirmed.slice((confirmedPage - 1) * 50, confirmedPage * 50)"
       :key="allocation.refundTxId"
@@ -326,6 +349,8 @@ function confirmHigh() {
       >
         {{ label(allocation.refundTxId) }} · {{ allocation.status === 'rejected' ? '已否决' : '已撤销' }}
         <button
+          class="ghost"
+          type="button"
           :disabled="store.refundBusy"
           @click="
             save([

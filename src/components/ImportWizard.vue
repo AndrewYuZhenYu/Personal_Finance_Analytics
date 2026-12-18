@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { Upload } from 'lucide-vue-next'
 import Decimal from 'decimal.js'
 import { cloudTransactionError } from '../domain/cloudContract'
 import {
@@ -22,6 +23,7 @@ const files = ref<File[]>([]),
   index = ref(0),
   step = ref(0),
   loading = ref(false),
+  dragging = ref(false),
   message = ref(''),
   skipErrors = ref(false)
 const fileHash = ref(''),
@@ -626,13 +628,27 @@ async function commit() {
       <div
         v-if="step === 0 && props.showUpload"
         class="upload-zone"
-        @dragover.prevent
-        @drop.prevent="dropFiles"
+        :class="{ 'is-dragging': dragging }"
+        @dragenter.prevent="dragging = true"
+        @dragover.prevent="dragging = true"
+        @dragleave.self="dragging = false"
+        @drop.prevent="
+          (e) => {
+            dragging = false
+            dropFiles(e)
+          }
+        "
       >
-        <div class="upload-symbol">↑</div>
+        <div class="upload-symbol">
+          <Upload :size="20" />
+        </div>
         <h3>拖入 XLSX，或点击选择</h3>
         <p>可一次选择多个文件；单个文件上限 15 MB / 50,000 行。</p>
-        <input aria-label="选择 XLSX 文件" type="file" multiple accept=".xlsx" @change="selectFiles" />
+        <label class="file-button" :class="{ 'is-disabled': loading }">
+          <Upload :size="15" />
+          选择 XLSX 文件
+          <input aria-label="选择 XLSX 文件" type="file" multiple accept=".xlsx" @change="selectFiles" />
+        </label>
         <div v-if="files.length" class="file-list">
           <span v-for="(f, fileIndex) in files" :key="fileIndex"
             >{{ store.ledger.settings.privacy ? '••••.xlsx' : f.name
@@ -651,6 +667,7 @@ async function commit() {
       </div>
       <button
         v-if="!props.showUpload && step === 0 && files.length"
+        class="ghost"
         type="button"
         :disabled="loading"
         @click="readCurrent"
@@ -781,8 +798,8 @@ async function commit() {
               <option value="error">错误</option>
               <option value="new">新增</option>
               <option value="duplicate">重复</option></select
-            ><button type="button" @click="decideSuspected('keep')">全部疑似保留</button
-            ><button type="button" @click="decideSuspected('skip')">全部疑似跳过</button>
+            ><button class="ghost" type="button" @click="decideSuspected('keep')">全部疑似保留</button
+            ><button class="ghost" type="button" @click="decideSuspected('skip')">全部疑似跳过</button>
           </div>
           <div class="preview-table">
             <table>
@@ -879,8 +896,8 @@ async function commit() {
         <button class="ghost" type="button" @click="resetWizard">继续导入</button>
       </div>
       <div v-if="!loading && files.length && step < 3" class="button-row">
-        <button type="button" @click="gotoNext">跳过当前文件，继续</button
-        ><button type="button" @click="resetWizard">清空队列</button>
+        <button class="ghost" type="button" @click="gotoNext">跳过当前文件，继续</button
+        ><button class="ghost" type="button" @click="resetWizard">清空队列</button>
       </div>
       <div v-if="Object.keys(fileReports).length" class="file-results">
         <h3>逐文件处理结果</h3>
@@ -893,7 +910,7 @@ async function commit() {
           <p>{{ report.message }}</p>
         </div>
       </div>
-      <button v-if="preview && !committing && step < 3" type="button" @click="cancelTask">
+      <button v-if="preview && !committing && step < 3" class="ghost" type="button" @click="cancelTask">
         取消本次预检并释放任务
       </button>
       <p v-if="message && step !== 3" class="notice warning" role="alert">{{ message }}</p>

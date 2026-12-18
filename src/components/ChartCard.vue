@@ -355,7 +355,7 @@ function exportCsv() {
     <div v-if="privacy" class="chart-placeholder">隐私模式已隐藏图表金额和明细</div>
     <div v-else-if="!data.option" class="chart-placeholder">{{ data.reason }}<slot name="empty" /></div>
     <p v-if="renderError && !privacy && data.option" class="notice warning" role="alert">
-      {{ renderError }} <button type="button" @click="render">重试绘图</button>
+      {{ renderError }} <button class="ghost" type="button" @click="render">重试绘图</button>
     </p>
     <div
       v-show="!privacy && data.option"

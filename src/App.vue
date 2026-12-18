@@ -1327,9 +1327,20 @@ function openDrillTransaction(tx: Transaction) {
         <template v-else-if="page === 'cashflow'"
           ><section class="panel">
             <h2>月度收支核对</h2>
-            <div class="button-row">
-              <button @click="cashflowView = 'effective'">实际收支（退款冲销后）</button
-              ><button @click="cashflowView = 'raw'">原始银行资金流</button>
+            <div class="segmented">
+              <button
+                type="button"
+                :class="{ active: cashflowView === 'effective' }"
+                @click="cashflowView = 'effective'"
+              >
+                实际收支（退款冲销后）</button
+              ><button
+                type="button"
+                :class="{ active: cashflowView === 'raw' }"
+                @click="cashflowView = 'raw'"
+              >
+                原始银行资金流
+              </button>
             </div>
             <p>
               实际收支按原消费日期、原支付账户，含截至当前已确认退款；跨期/单账户实际收支不等于该期银行变动。
@@ -1599,9 +1610,9 @@ function openDrillTransaction(tx: Transaction) {
                 ><Search :size="17" /><input
                   v-model="store.filter.search"
                   placeholder="搜索摘要、对手或备注" /></label
-              ><span v-if="store.filter.merchant"
+              ><span v-if="store.filter.merchant" class="status-pill"
                 >商户：{{ store.ledger.settings.privacy ? '••••' : store.filter.merchant
-                }}<button type="button" @click="store.filter.merchant = ''">清除商户条件</button></span
+                }}<button class="text-button" type="button" @click="store.filter.merchant = ''">清除</button></span
               ><select v-model="store.filter.direction" aria-label="筛选资金方向">
                 <option value="">全部方向</option>
                 <option value="inflow">入账（非本人）</option>
@@ -1997,11 +2008,32 @@ function openDrillTransaction(tx: Transaction) {
                 {{ classificationExpenseRows.length }} 笔 = 已分类 {{ classifiedRows.length }} + 待分类
                 {{ scopedPendingRows.length }}；人工/规则仅为已分类来源。
               </p>
-              <div class="button-row">
-                <button @click="classificationView = 'pending'">待分类 {{ scopedPendingRows.length }}</button
-                ><button @click="classificationView = 'all'">全部已分类 {{ classifiedRows.length }}</button
-                ><button @click="classificationView = 'manual'">人工来源</button
-                ><button @click="classificationView = 'rule'">规则来源</button>
+              <div class="segmented">
+                <button
+                  type="button"
+                  :class="{ active: classificationView === 'pending' }"
+                  @click="classificationView = 'pending'"
+                >
+                  待分类 {{ scopedPendingRows.length }}</button
+                ><button
+                  type="button"
+                  :class="{ active: classificationView === 'all' }"
+                  @click="classificationView = 'all'"
+                >
+                  全部已分类 {{ classifiedRows.length }}</button
+                ><button
+                  type="button"
+                  :class="{ active: classificationView === 'manual' }"
+                  @click="classificationView = 'manual'"
+                >
+                  人工来源</button
+                ><button
+                  type="button"
+                  :class="{ active: classificationView === 'rule' }"
+                  @click="classificationView = 'rule'"
+                >
+                  规则来源
+                </button>
               </div>
               <div class="button-row">
                 <select v-model="classificationCurrency">
@@ -2136,8 +2168,9 @@ function openDrillTransaction(tx: Transaction) {
                               : `确认 ${group.targetCount} 笔（排除 ${group.count - group.targetCount} 笔）`
                       }}
                     </button>
-                    <button type="button" @click="categoryCreateTarget = group.key">为此组新增类别</button
+                    <button class="ghost" type="button" @click="categoryCreateTarget = group.key">为此组新增类别</button
                     ><button
+                      class="ghost"
                       type="button"
                       :disabled="merchantSaving[group.key]"
                       @click="expandedMerchant = expandedMerchant === group.key ? '' : group.key"
@@ -2160,19 +2193,22 @@ function openDrillTransaction(tx: Transaction) {
                             :value="row.tx.txId"
                             :disabled="merchantSaving[group.key]"
                           />排除</label
-                        ><button type="button" @click="openTx(row.tx)">
+                        ><button class="text-button" type="button" @click="openTx(row.tx)">
                           {{ row.tx.bookingDate }} · {{ amount(row.tx.amount, row.tx.currency) }} ·
                           {{ store.ledger.settings.privacy ? '••••' : row.tx.summary }}
                         </button>
                       </div>
-                      <button :disabled="merchantDetailPage <= 1" @click="merchantDetailPage--">上一页</button
-                      ><span>{{ merchantDetailPage }} / {{ Math.max(1, Math.ceil(group.count / 50)) }}</span
-                      ><button
-                        :disabled="merchantDetailPage * 50 >= group.count"
-                        @click="merchantDetailPage++"
-                      >
-                        下一页
-                      </button>
+                      <div class="pagination">
+                        <button type="button" :disabled="merchantDetailPage <= 1" @click="merchantDetailPage--">上一页</button
+                        ><span>{{ merchantDetailPage }} / {{ Math.max(1, Math.ceil(group.count / 50)) }}</span
+                        ><button
+                          type="button"
+                          :disabled="merchantDetailPage * 50 >= group.count"
+                          @click="merchantDetailPage++"
+                        >
+                          下一页
+                        </button>
+                      </div>
                     </div>
                     <p v-if="merchantErrors[group.key]" role="alert">{{ merchantErrors[group.key] }}</p>
                   </div>
@@ -2299,14 +2335,18 @@ function openDrillTransaction(tx: Transaction) {
                 <span
                   >{{ tx.bookingDate }} · {{ store.ledger.settings.privacy ? '••••' : tx.summary }} ·
                   {{ tx.quality.join('；') }}</span
-                ><button type="button" @click="openTx(tx)">查看</button
-                ><button
-                  type="button"
-                  :disabled="actionSaving[tx.txId]"
-                  @click="saveAction(tx.txId, () => reviewQuality(tx.txId))"
                 >
-                  标记已核对
-                </button>
+                <div class="button-row">
+                  <button class="ghost" type="button" @click="openTx(tx)">查看</button
+                  ><button
+                    class="primary"
+                    type="button"
+                    :disabled="actionSaving[tx.txId]"
+                    @click="saveAction(tx.txId, () => reviewQuality(tx.txId))"
+                  >
+                    标记已核对
+                  </button>
+                </div>
               </div>
               <div class="pagination">
                 <button type="button" :disabled="qualityPage <= 1" @click="qualityPage--">上一页</button
@@ -2604,7 +2644,7 @@ function openDrillTransaction(tx: Transaction) {
                   placeholder="本人户名"
                   :disabled="ownerNameSaving"
                 />
-                <button type="button" :disabled="ownerNameSaving" @click="saveOwnerName()">
+                <button class="ghost" type="button" :disabled="ownerNameSaving" @click="saveOwnerName()">
                   {{ ownerNameSaving ? '正在保存…' : '保存本人姓名' }}
                 </button>
               </div>
@@ -2678,7 +2718,7 @@ function openDrillTransaction(tx: Transaction) {
         <section v-show="page === 'data'" class="data-import-area">
           <div class="section-heading">
             <h2>导入流水</h2>
-            <div class="button-row">
+            <div class="segmented" role="tablist" aria-label="导入格式">
               <button type="button" :class="{ active: importFormat === 'pdf' }" @click="importFormat = 'pdf'">
                 PDF</button
               ><button

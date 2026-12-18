@@ -51,6 +51,12 @@ textarea {
 }
 button {
   cursor: pointer;
+  transition:
+    background-color 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease,
+    box-shadow 150ms ease,
+    filter 150ms ease;
 }
 button:disabled {
   opacity: 0.45;
@@ -65,6 +71,15 @@ textarea {
   border-radius: 8px;
   padding: 9px 11px;
   outline: none;
+  transition:
+    border-color 150ms ease,
+    box-shadow 150ms ease,
+    background-color 150ms ease;
+}
+input:hover:not(:disabled),
+select:hover:not(:disabled),
+textarea:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--data) 40%, var(--line));
 }
 input:focus,
 select:focus,
@@ -441,35 +456,80 @@ label textarea {
 }
 .primary,
 .ghost,
-.file-button {
+.file-button,
+.pagination button,
+.button-row > button:not([class]),
+.setting-row > button:not([class]) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 7px;
   border-radius: 8px;
-  padding: 10px 15px;
+  padding: 9px 15px;
   font-size: 12px;
   font-weight: 700;
   white-space: nowrap;
+  line-height: 1.2;
 }
 .primary {
   background: var(--blue);
   color: var(--card);
   border: 1px solid var(--blue);
 }
-.primary:hover {
-  filter: brightness(1.13);
+.primary:hover:not(:disabled) {
+  filter: brightness(1.1);
 }
 .ghost,
-.file-button {
+.file-button,
+.pagination button,
+.button-row > button:not([class]),
+.setting-row > button:not([class]) {
   background: var(--card);
   border: 1px solid var(--line);
   color: var(--text);
 }
-.ghost:hover,
-.file-button:hover {
+.ghost:hover:not(:disabled),
+.file-button:hover,
+.pagination button:hover:not(:disabled),
+.button-row > button:not([class]):hover:not(:disabled),
+.setting-row > button:not([class]):hover:not(:disabled) {
   border-color: var(--data);
   color: var(--data);
+  background: color-mix(in srgb, var(--soft-blue) 45%, var(--card));
+}
+.segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--page) 75%, var(--line));
+  border: 1px solid var(--line);
+  flex-wrap: wrap;
+}
+.segmented button {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  border-radius: 7px;
+  padding: 7px 14px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.segmented button:hover:not(:disabled):not(.active) {
+  color: var(--text);
+  background: color-mix(in srgb, var(--card) 55%, transparent);
+}
+.segmented button.active {
+  background: var(--card);
+  color: var(--blue);
+  border-color: color-mix(in srgb, var(--line) 80%, var(--data));
+  font-weight: 700;
+  box-shadow: 0 1px 3px rgba(24, 43, 67, 0.08);
 }
 .text-button {
   border: 0;
@@ -898,7 +958,11 @@ label textarea {
   gap: 9px;
   margin-top: 17px;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
+}
+.pagination button {
+  padding: 6px 12px;
+  font-weight: 600;
 }
 .bulk-bar {
   background: var(--soft-blue);
@@ -1070,6 +1134,10 @@ label textarea {
   background: #fff3df;
   color: #905b21;
 }
+:root[data-theme='dark'] .notice.warning {
+  background: color-mix(in srgb, #e59a24 16%, var(--card));
+  color: #f6c26b;
+}
 .notice p {
   color: inherit;
   margin: 3px 0;
@@ -1119,46 +1187,85 @@ label textarea {
   font-weight: 700;
 }
 .upload-zone {
-  min-height: 230px;
-  border: 1px dashed #a9bdd2;
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--soft-blue) 50%, var(--card));
+  min-height: 210px;
+  border: 1.5px dashed color-mix(in srgb, var(--data) 35%, var(--line));
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--soft-blue) 45%, var(--card));
   display: flex;
   align-items: center;
   justify-content: center;
   flex-direction: column;
-  padding: 23px;
+  gap: 6px;
+  padding: 28px 23px;
   text-align: center;
+  transition:
+    border-color 160ms ease,
+    background-color 160ms ease,
+    box-shadow 160ms ease;
+}
+.upload-zone:hover {
+  border-color: color-mix(in srgb, var(--data) 65%, var(--line));
+  background: color-mix(in srgb, var(--soft-blue) 62%, var(--card));
+}
+.upload-zone.is-dragging {
+  border-color: var(--data);
+  border-style: solid;
+  background: color-mix(in srgb, var(--soft-blue) 85%, var(--card));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--data) 14%, transparent);
+}
+.upload-zone h3 {
+  margin: 0;
 }
 .upload-zone p {
-  font-size: 11px;
+  font-size: 12px;
+  margin-bottom: 10px;
 }
-.upload-zone input {
-  width: min(100%, 320px);
+.upload-zone .file-button {
+  padding: 10px 18px;
 }
 .upload-symbol {
-  font-size: 28px;
+  font-size: 20px;
   color: var(--data);
-  border-radius: 11px;
+  border-radius: 12px;
   background: var(--card);
-  width: 45px;
-  height: 45px;
+  border: 1px solid var(--line);
+  box-shadow: 0 2px 8px rgba(24, 43, 67, 0.05);
+  width: 48px;
+  height: 48px;
   display: grid;
   place-items: center;
-  margin-bottom: 13px;
+  margin-bottom: 8px;
 }
 .file-list {
   display: flex;
   flex-wrap: wrap;
-  gap: 7px;
-  margin: 12px;
+  justify-content: center;
+  gap: 8px;
+  margin: 10px 0;
 }
 .file-list span {
-  font-size: 10px;
-  color: var(--data);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text);
   background: var(--card);
-  padding: 5px;
-  border-radius: 6px;
+  border: 1px solid var(--line);
+  padding: 5px 10px;
+  border-radius: 8px;
+}
+.file-list button {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 4px;
+  border-radius: 4px;
+}
+.file-list button:hover:not(:disabled) {
+  color: var(--red);
+  background: color-mix(in srgb, var(--red) 10%, transparent);
 }
 .import-file {
   font-size: 12px;
@@ -1235,12 +1342,15 @@ label textarea {
   color: var(--red);
 }
 .checkbox {
-  display: flex;
+  display: inline-flex;
   flex-direction: row;
-  align-items: flex-start;
+  align-items: center;
   gap: 8px;
-  font-size: 11px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text);
   margin: 12px 0;
+  cursor: pointer;
 }
 .result-card {
   text-align: center;
@@ -1749,6 +1859,12 @@ label textarea {
   gap: 9px;
   margin: 16px 0;
 }
+.pdf-actions {
+  margin: 16px 0 12px;
+}
+.pdf-actions .checkbox {
+  margin: 0 0 0 auto;
+}
 .pdf-entry {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(170px, 240px) auto;
@@ -1756,8 +1872,12 @@ label textarea {
   align-items: center;
   border: 1px solid var(--line);
   border-radius: 10px;
-  padding: 11px 13px;
+  padding: 12px 14px;
   background: color-mix(in srgb, var(--card) 88%, var(--soft-blue));
+  transition: border-color 150ms ease;
+}
+.pdf-entry:hover {
+  border-color: color-mix(in srgb, var(--data) 35%, var(--line));
 }
 .pdf-entry-main {
   min-width: 0;
@@ -1777,12 +1897,6 @@ label textarea {
 .pdf-entry-main .error-text {
   color: var(--red);
 }
-.pdf-actions {
-  margin: 14px 0;
-}
-.pdf-actions .checkbox {
-  margin-left: auto;
-}
 .pdf-result {
   border-top: 1px solid var(--line);
   margin-top: 18px;
@@ -1801,6 +1915,7 @@ label textarea {
   padding: 8px 11px;
   font-size: 12px;
   color: var(--text);
+  font-variant-numeric: tabular-nums;
 }
 .pdf-stats b {
   color: var(--data);
@@ -1857,6 +1972,21 @@ label textarea {
 
 .merchant-leave-active { transition: opacity 180ms ease, transform 180ms ease; }
 .merchant-leave-to { opacity: 0; transform: translateY(-6px); }
-@media (prefers-reduced-motion: reduce) { .merchant-leave-active { transition: none; } }
+.file-button.is-disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  button,
+  input,
+  select,
+  textarea,
+  .upload-zone,
+  .pdf-entry,
+  .merchant-leave-active {
+    transition: none;
+  }
+}
 
 .import-lock { border: 0; padding: 0; margin: 0; min-width: 0; }
