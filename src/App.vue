@@ -917,22 +917,41 @@ async function applyRestore() {
     feedback.value = error instanceof Error ? error.message : '备份恢复失败，原账本未更改'
   }
 }
+const revokingBatchId = ref('')
+const revokeProgress = ref<{ done: number; total: number } | null>(null)
+const revokeMessage = ref('')
 async function removeBatch(id: string) {
   if (store.mode === 'demo') {
     feedback.value = '演示账本不能撤销批次'
     return
   }
+  if (revokingBatchId.value) return
   const batch = store.ledger.batches.find((b) => b.batchId === id)
   if (!batch) return
   if (
     !confirm(`撤销批次 ${id.slice(0, 8)}，可能删除仅属于此批次的 ${batch.count} 笔交易及其分类。请先备份。`)
   )
     return
+  revokingBatchId.value = id
+  revokeProgress.value = null
+  revokeMessage.value = '正在准备撤销批次…'
   try {
-    const result = await store.removeBatch(id)
-    feedback.value = `批次已撤销：本次删除${result.removed}笔、保留其他有效来源${result.retained}笔；原有退款缺失端点会列为无效待核对`
+    const result = await store.removeBatch(id, (done, total) => {
+      revokeProgress.value = { done, total }
+      revokeMessage.value = total
+        ? `正在撤销批次：已处理 ${done} / ${total} 条记录…`
+        : '正在清理批次记录…'
+    })
+    const summary = `批次已撤销：本次删除${result.removed}笔、保留其他有效来源${result.retained}笔；原有退款缺失端点会列为无效待核对`
+    revokeMessage.value = summary
+    feedback.value = summary
   } catch (error) {
-    feedback.value = error instanceof Error ? error.message : '撤销失败'
+    const msg = error instanceof Error ? error.message : '撤销失败'
+    revokeMessage.value = msg
+    feedback.value = msg
+  } finally {
+    revokingBatchId.value = ''
+    revokeProgress.value = null
   }
 }
 async function exportXlsx() {
@@ -2569,6 +2588,9 @@ function openDrillTransaction(tx: Transaction) {
                 <h2>导入批次</h2>
               </div>
             </div>
+            <div v-if="revokeMessage" class="notice" style="margin-bottom: 12px">
+              {{ revokeMessage }}
+            </div>
             <div class="table-scroll">
               <table>
                 <thead>
@@ -2592,15 +2614,33 @@ function openDrillTransaction(tx: Transaction) {
                     <td>{{ batch.count }}</td>
                     <td>{{ batch.duplicateCount }}</td>
                     <td>{{ batch.suspectedCount }}</td>
-                    <td>{{ batch.status }}</td>
+                    <td>
+                      {{
+                        {
+                          complete: '已完成',
+                          revoking: '撤销中断（可继续）',
+                          partial: '部分完成',
+                          failed: '已失败/空批次',
+                        }[batch.status] ?? batch.status
+                      }}
+                    </td>
                     <td>
                       <button
                         v-if="store.mode !== 'demo'"
                         class="text-button danger"
                         type="button"
+                        :disabled="Boolean(revokingBatchId) || store.importing"
                         @click="removeBatch(batch.batchId)"
                       >
-                        撤销
+                        {{
+                          revokingBatchId === batch.batchId
+                            ? revokeProgress?.total
+                              ? `撤销中 ${revokeProgress.done}/${revokeProgress.total}`
+                              : '撤销中…'
+                            : batch.status === 'revoking'
+                              ? '继续撤销'
+                              : '撤销'
+                        }}
                       </button>
                     </td>
                   </tr>

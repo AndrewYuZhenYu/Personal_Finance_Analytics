@@ -1350,7 +1350,7 @@ export const useLedgerStore = defineStore('ledger', () => {
       throw error
     }
   }
-  async function removeBatch(id: string) {
+  async function removeBatch(id: string, onProgress?: (done: number, total: number) => void) {
     if (mode.value === 'demo') throw new Error('演示账本不能撤销批次')
     if (mode.value === 'cloud') {
       if (importing.value || annotationTasks.size || refundBusy.value || metadataTasks)
@@ -1360,7 +1360,7 @@ export const useLedgerStore = defineStore('ledger', () => {
       importing.value = true
       const startedSession = session
       try {
-        return await removeCloudBatch(uid, id)
+        return await removeCloudBatch(uid, id, onProgress)
       } finally {
         try {
           const refreshed = await loadCloud(uid)

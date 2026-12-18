@@ -751,6 +751,7 @@ export async function updateCloudAnnotations(
 export async function removeCloudBatch(
   uid: string,
   batchId: string,
+  onProgress?: (done: number, total: number) => void,
 ): Promise<{ removed: number; retained: number }> {
   const { db } = initFirebase(),
     batchRef = doc(db, 'users', uid, 'importBatches', batchId)
@@ -762,49 +763,92 @@ export async function removeCloudBatch(
   // An interrupted operation remains revoking and is safe to call again.
   let removed = 0,
     retained = 0
-  const records = await getDocsFromServer(
-    query(root(uid, 'transactions'), where('batchIds', 'array-contains', batchId)),
+  const [records, allBatches, allFingerprints, allLinks] = await Promise.all([
+    getDocsFromServer(query(root(uid, 'transactions'), where('batchIds', 'array-contains', batchId))),
+    getDocsFromServer(root(uid, 'importBatches')),
+    getDocsFromServer(root(uid, 'fingerprints')),
+    getDocsFromServer(root(uid, 'links')),
+  ])
+  const validBatchIds = new Set(
+    allBatches.docs
+      .filter((item) => item.id !== batchId && !['failed', 'revoking'].includes(item.data().status))
+      .map((item) => item.id),
   )
-  for (const record of records.docs) {
-    const fingerprints = await getDocs(query(root(uid, 'fingerprints'), where('txId', '==', record.id)))
-    const links = await getDocs(query(root(uid, 'links'), where('txIds', 'array-contains', record.id)))
-    const outcome = await runTransaction(db, async (transaction) => {
-      const current = await transaction.get(record.ref),
-        journal = await transaction.get(batchRef)
-      if (!current.exists() || !journal.exists() || !(current.data().batchIds as string[]).includes(batchId))
-        return 'missing'
-      if (journal.data().status !== 'revoking') throw new Error('批次撤销状态已改变，请刷新重试')
-      const ids = (current.data().batchIds as string[]).filter((id) => id !== batchId)
-      const otherBatches = await Promise.all(
-        ids.map((id) => transaction.get(doc(db, 'users', uid, 'importBatches', id))),
-      )
-      const latestFingerprints = await Promise.all(fingerprints.docs.map((item) => transaction.get(item.ref)))
-      const latestLinks = await Promise.all(links.docs.map((item) => transaction.get(item.ref)))
-      const valid = ids.filter(
-        (_, index) =>
-          otherBatches[index]?.exists() &&
-          !['failed', 'revoking'].includes(otherBatches[index]!.data()?.status),
-      )
-      if (valid.length) {
-        transaction.update(record.ref, { batchIds: valid })
-        return 'retained'
-      }
-      transaction.delete(record.ref)
-      transaction.delete(doc(db, 'users', uid, 'annotations', record.id))
-      for (const item of latestFingerprints)
-        if (item.exists() && item.data().txId === record.id) transaction.delete(item.ref)
-      for (const item of latestLinks)
-        if (item.exists() && item.data().type !== 'refund' && item.data().status === 'confirmed')
-          transaction.update(item.ref, { status: 'removed', revision: item.data().revision + 1 })
-      return 'removed'
-    })
-    if (outcome === 'removed') removed++
-    else if (outcome === 'retained') retained++
+  const fingerprintsByTx = new Map<string, (typeof allFingerprints.docs)[number][]>()
+  for (const fp of allFingerprints.docs) {
+    const txId = String(fp.data().txId ?? '')
+    if (!txId) continue
+    const list = fingerprintsByTx.get(txId) ?? []
+    list.push(fp)
+    fingerprintsByTx.set(txId, list)
   }
+  const linksByTx = new Map<string, (typeof allLinks.docs)[number][]>()
+  for (const link of allLinks.docs) {
+    const txIds = (link.data().txIds as string[] | undefined) ?? []
+    for (const txId of txIds) {
+      const list = linksByTx.get(txId) ?? []
+      list.push(link)
+      linksByTx.set(txId, list)
+    }
+  }
+  const total = records.docs.length
+  onProgress?.(0, total)
+  let batch = writeBatch(db)
+  let ops = 0
+  let done = 0
+  const flush = async () => {
+    if (!ops) return
+    await batch.commit()
+    batch = writeBatch(db)
+    ops = 0
+    onProgress?.(done, total)
+  }
+  const updatedLinks = new Set<string>()
+  for (const record of records.docs) {
+    const ids = ((record.data().batchIds as string[] | undefined) ?? []).filter((id) => id !== batchId)
+    const valid = ids.filter((id) => validBatchIds.has(id))
+    const fpDocs = valid.length ? [] : (fingerprintsByTx.get(record.id) ?? [])
+    const linkDocs = valid.length
+      ? []
+      : (linksByTx.get(record.id) ?? []).filter(
+          (item) =>
+            !updatedLinks.has(item.id) &&
+            item.data().type !== 'refund' &&
+            item.data().status === 'confirmed',
+        )
+    const neededOps = valid.length ? 1 : 2 + fpDocs.length + linkDocs.length
+    if (ops + neededOps > 400) await flush()
+    if (valid.length) {
+      batch.update(record.ref, { batchIds: valid })
+      ops += 1
+      retained++
+    } else {
+      batch.delete(record.ref)
+      batch.delete(doc(db, 'users', uid, 'annotations', record.id))
+      ops += 2
+      for (const fp of fpDocs) {
+        batch.delete(fp.ref)
+        ops += 1
+      }
+      for (const link of linkDocs) {
+        updatedLinks.add(link.id)
+        batch.update(link.ref, { status: 'removed', revision: Number(link.data().revision ?? 0) + 1 })
+        ops += 1
+      }
+      removed++
+    }
+    done++
+  }
+  await flush()
   await runTransaction(db, async (transaction) => {
-    const batch = await transaction.get(batchRef)
-    if (batch.exists()) transaction.update(batchRef, { status: 'failed', count: 0 })
+    const snapshot = await transaction.get(batchRef)
+    if (snapshot.exists()) transaction.update(batchRef, { status: 'failed', count: 0 })
   })
+  await runTransaction(db, async (transaction) => {
+    const snapshot = await transaction.get(batchRef)
+    if (snapshot.exists() && snapshot.data().status === 'failed') transaction.delete(batchRef)
+  })
+  onProgress?.(total, total)
   return { removed, retained }
 }
 export async function saveCloudOwnerIdentity(uid: string, ownerName: string, expectedName: string) {
