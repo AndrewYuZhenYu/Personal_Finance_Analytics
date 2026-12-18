@@ -214,6 +214,14 @@ function appendFiles(incoming: File[]) {
   files.value.push(...incoming.filter((file) => /\.xlsx$/i.test(file.name)))
   if (step.value >= 3 && index.value >= files.value.length - incoming.length - 1) gotoNext()
 }
+function removeQueuedFile(fileIndex: number) {
+  if (loading.value || committing.value || fileIndex < index.value || fileIndex >= files.value.length) return
+  files.value.splice(fileIndex, 1)
+  if (fileIndex === index.value) {
+    preview.value = null
+    step.value = 0
+  }
+}
 function selectFiles(event: Event) {
   const input = event.target as HTMLInputElement
   appendFiles(Array.from(input.files ?? []))
@@ -631,13 +639,7 @@ async function commit() {
             }}<button
               type="button"
               :disabled="loading || committing || fileIndex < index"
-              @click="
-                files.splice(fileIndex, 1)
-                if (fileIndex === index) {
-                  preview = null
-                  step = 0
-                }
-              "
+              @click="removeQueuedFile(fileIndex)"
             >
               移除
             </button></span

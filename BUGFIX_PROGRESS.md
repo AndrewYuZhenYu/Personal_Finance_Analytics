@@ -1,3 +1,15 @@
+# 2026-12-18 Pages 构建失败修复
+
+失败记录：[GitHub Actions 50207459579](https://github.com/AndrewYuZhenYu/Personal_Finance_Analytics/actions/runs/50207459579)，提交 `f280383`。已读取真实 job 日志：依赖安装成功，`Build site` 在 Vue 生产编译阶段失败，错误为 `ImportWizard.vue:634` 的 `Unexpected token, expected comma`。截图中的 Node.js 弃用提示不是本次停止构建的位置。
+
+原因及修复：移除排队文件按钮的 `@click` 包含格式化后的多行语句，缺少语句分隔，Vue 编译器把它作为表达式解析。现已提取为脚本函数 `removeQueuedFile`，模板只调用函数，并保留加载中/提交中/已处理文件的保护。
+
+验证增强：新增 `scripts/check-vue-templates.mjs`，使用项目已安装的 Vue SFC 编译器、生产模式及对应 TS 表达式选项静态编译全部组件。修复前实际复现同一语法错误并返回 exit 1；修复后全部 8 个组件通过。此检查接入 `npm run typecheck`，构建也先调用该检查，补上此前仅类型检查不能拦截该错误的缺口。
+
+本轮检查：类型及生产模板静态编译、ESLint、差异检查。未运行全量构建、自动化或浏览器测试；没有推送、更改线上 Secrets/Variables、重跑部署或发布 Rules。修复后的线上 CI 结果仍需推送后确认。
+
+---
+
 # 2026-12-18 图表空白回归修复
 
 用户反馈图表再次无法显示。静态定位到 `ChartCard.vue` 的可见性循环：`visible=false` 时延迟数据集返回空 option，画布被 `v-show` 隐藏，但 IntersectionObserver 又观察该隐藏画布，首次可见事件不能解除等待。
