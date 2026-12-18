@@ -264,6 +264,13 @@ describe('Excel 合同与去重', () => {
     expect(accountIdFor('中国银行股份有限公司', '00001234', ledger.accounts)).toBe('A')
     ledger.accounts.push({ ...ledger.accounts[0], accountId: 'C', sourceAccountKeys: ['99991234'] })
     expect(accountIdFor('中国银行', '00001234', ledger.accounts)).toBeNull()
+    ledger.accounts.push({
+      ...ledger.accounts[0],
+      accountId: 'D',
+      bankName: '中国工商银行',
+      sourceAccountKeys: ['6222020000005678'],
+    })
+    expect(accountIdFor('工商银行', '6222****5678', ledger.accounts)).toBe('D')
   })
   it('按表头而非列号解析，保留账号前导零和原始字段', () => {
     const wb = new ExcelJS.Workbook()
@@ -293,7 +300,7 @@ describe('Excel 合同与去重', () => {
     expect(p.rows[0].tx?.summary).toBe('原文Ａ')
     expect(p.rows[0].tx?.transactionTime).toBeNull()
   })
-  it('弱证据按已入库次数去重，强证据的同文件重复自动跳过', () => {
+  it('已入库重复交易自动跳过，同文件多条相同交易标记疑似', () => {
     const { ledger } = sample()
     ledger.transactions = []
     const t = { ...sample().ledger.transactions[0], amount: parseMoney('-12', 'CNY') }
@@ -310,8 +317,8 @@ describe('Excel 合同与去重', () => {
     expect(rows[1].decision).toBe('pending')
     ledger.transactions.push(t)
     matchImportRows(rows, ledger)
-    expect(rows.map((x) => x.status)).toEqual(['suspected', 'suspected'])
-    expect(rows.map((x) => x.decision)).toEqual(['pending', 'pending'])
+    expect(rows.map((x) => x.status)).toEqual(['duplicate', 'suspected'])
+    expect(rows.map((x) => x.decision)).toEqual(['skip', 'pending'])
     t.reference = 'unique-bank-ref'
     t.fingerprint = transactionFingerprint(t)
     const strongRows: PreviewRow[] = [1, 2].map((i) => ({

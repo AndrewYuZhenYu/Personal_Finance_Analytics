@@ -161,10 +161,34 @@ export async function sourceTransactionId(preview: ImportPreview, row: PreviewRo
     ).buffer,
   )
 }
+const BANK_ALIASES: Record<string, string> = {
+  工行: '工商银行',
+  中国工商银行: '工商银行',
+  建行: '建设银行',
+  中国建设银行: '建设银行',
+  农行: '农业银行',
+  中国农业银行: '农业银行',
+  中行: '中国银行',
+  交行: '交通银行',
+  招行: '招商银行',
+  邮储: '邮政储蓄银行',
+  邮储银行: '邮政储蓄银行',
+  中国邮政储蓄银行: '邮政储蓄银行',
+  中国民生银行: '民生银行',
+  中国光大银行: '光大银行',
+  浦发: '浦发银行',
+  上海浦东发展银行: '浦发银行',
+  兴业: '兴业银行',
+  中信: '中信银行',
+  平安: '平安银行',
+  广发: '广发银行',
+  华夏: '华夏银行',
+}
 export function normalizeBank(value: string) {
-  return normalizeText(value)
+  const cleaned = normalizeText(value)
     .replace(/\s+/g, '')
     .replace(/(?:股份)?有限公司$/, '')
+  return BANK_ALIASES[cleaned] ?? cleaned
 }
 export function normalizeAccountKey(value: string) {
   return normalizeText(value)
@@ -193,7 +217,15 @@ export function accountIdFor(bank: string, key: string, accounts: Account[]): st
   )
   if (exact.length === 1) return exact[0].accountId
   if (exact.length > 1 || source.length < 4) return null
-  return null
+  const suffix = source.slice(-4)
+  const suffixMatches = sameBank.filter((account) =>
+    account.sourceAccountKeys.some((value) => {
+      if (value.startsWith('sha256:')) return false
+      const normalized = normalizeAccountKey(value)
+      return normalized.length >= 4 && (normalized.endsWith(suffix) || source.endsWith(normalized))
+    }),
+  )
+  return suffixMatches.length === 1 ? suffixMatches[0].accountId : null
 }
 export function transactionFingerprint(tx: Transaction): string {
   const norm = (s: string) => s.normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase()
@@ -286,10 +318,9 @@ export function matchImportRows(
     }
     const count = (seen.get(tx.fingerprint) ?? 0) + 1
     seen.set(tx.fingerprint, count)
-    const strong = Boolean(tx.reference || (tx.transactionTime && tx.balance))
     const historyCount = existing.get(tx.fingerprint) ?? 0
-    const matched = strong && count <= historyCount
-    const suspected = (!strong && historyCount > 0) || (count > 1 && count > historyCount)
+    const matched = count <= historyCount
+    const suspected = count > 1 && count > historyCount
     row.status = suspected ? 'suspected' : matched ? 'duplicate' : 'new'
     row.decision = suspected ? 'pending' : matched ? 'skip' : 'keep'
   }
