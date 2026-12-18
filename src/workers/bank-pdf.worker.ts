@@ -2,11 +2,12 @@ import wasmUrl from '../../node_modules/mupdf/dist/mupdf-wasm.wasm?url'
 
 // Vite prebundles mupdf.js into a different directory. Point MuPDF at the
 // emitted WASM asset before loading the original, unmodified PDF worker.
+const resolvedWasmUrl = new URL(wasmUrl, import.meta.url).href
 const scope = globalThis as typeof globalThis & {
   $libmupdf_wasm_Module?: { locateFile: (name: string) => string }
   postMessage: (message: unknown) => void
 }
-scope.$libmupdf_wasm_Module = { locateFile: () => wasmUrl }
+scope.$libmupdf_wasm_Module = { locateFile: () => resolvedWasmUrl }
 
 // The original worker installs onmessage when its module finishes loading.
 // Keep messages posted during this async import so password probes are not lost.
@@ -15,8 +16,11 @@ scope.onmessage = (event) => {
   pending.push(event)
 }
 try {
-  const { HEADERS, rowValues, convertBankPdfs, makeXlsx } =
-    await import('../vendor/bank_pdf_browser/index.mjs')
+  const [{ HEADERS, rowValues, convertBankPdfs, makeXlsx }, { finish, newReport }] =
+    await Promise.all([
+      import('../vendor/bank_pdf_browser/index.mjs'),
+      import('../vendor/bank_pdf_browser/core.mjs'),
+    ])
   const nativePost = self.postMessage.bind(self) as unknown as (
     message: unknown,
     transfer: Transferable[],
@@ -35,10 +39,32 @@ try {
     nativePost(message, transfer ?? [])
   }) as typeof self.postMessage
   await import('../vendor/bank_pdf_browser/worker.mjs')
-  const { finish, newReport } = await import('../vendor/bank_pdf_browser/core.mjs')
   const originalHandler = scope.onmessage as ((event: MessageEvent) => void) | null
+  let mupdfPromise: Promise<unknown> | null = null
+  const ensureMuPDF = () => {
+    if (!mupdfPromise) {
+      mupdfPromise = import('mupdf').catch((err: unknown) => {
+        mupdfPromise = null
+        throw err
+      })
+    }
+    return mupdfPromise
+  }
   let converting = false
   scope.onmessage = async (event) => {
+    if (event.data.type === 'warmup') {
+      try {
+        await ensureMuPDF()
+        scope.postMessage({ type: 'ready' })
+      } catch (err) {
+        console.error('[bank-pdf.worker] MuPDF warmup failed:', err)
+        scope.postMessage({
+          type: 'init_error',
+          error: `PDF 解析引擎加载失败：${err instanceof Error ? err.message : String(err)}`,
+        })
+      }
+      return
+    }
     if (event.data.type === 'export_xlsx') {
       try {
         const merged = finish(event.data.rows as unknown[][], newReport(), event.data.rows.length)
@@ -58,6 +84,7 @@ try {
     }
     converting = true
     try {
+      await ensureMuPDF()
       const inputs = event.data.inputs as {
         id: number
         sourceHash?: string
@@ -162,14 +189,22 @@ try {
           sources,
         },
       })
-    } catch {
-      scope.postMessage({ type: 'error', error: '转换或结果组装失败，请重试；已完成结果保留' })
+    } catch (err) {
+      console.error('[bank-pdf.worker] convertCached failed:', err)
+      scope.postMessage({
+        type: 'error',
+        error: `转换或结果组装失败（${err instanceof Error ? err.message : '未知错误'}），请重试；已完成结果保留`,
+      })
     } finally {
       converting = false
     }
   }
   for (const event of pending) (scope.onmessage as ((event: MessageEvent) => void) | null)?.(event)
-} catch {
+} catch (err) {
+  console.error('[bank-pdf.worker] init failed:', err)
   scope.onmessage = null
-  scope.postMessage({ type: 'init_error', error: 'PDF 解析模块加载失败，请刷新页面后重试。' })
+  scope.postMessage({
+    type: 'init_error',
+    error: `PDF 解析模块加载失败（${err instanceof Error ? err.message : '未知错误'}），请刷新页面后重试。`,
+  })
 }
