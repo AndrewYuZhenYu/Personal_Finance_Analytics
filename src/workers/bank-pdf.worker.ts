@@ -41,9 +41,97 @@ try {
   await import('../vendor/bank_pdf_browser/worker.mjs')
   const originalHandler = scope.onmessage as ((event: MessageEvent) => void) | null
   let mupdfPromise: Promise<unknown> | null = null
+  const loadWasmBytes = async (): Promise<ArrayBuffer> => {
+    const cacheName = 'pfa-mupdf-wasm-v1'
+    try {
+      if (typeof caches !== 'undefined') {
+        const cache = await caches.open(cacheName)
+        const cached = await cache.match(resolvedWasmUrl)
+        if (cached) {
+          scope.postMessage({ type: 'engine_progress', percent: 100, text: '本地缓存加载引擎…' })
+          return await cached.arrayBuffer()
+        }
+      }
+    } catch {
+      // CacheStorage may be unavailable in private browsing; fall through to network fetch.
+    }
+    let lastError: unknown
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const abort = new AbortController()
+      const timer = setTimeout(() => abort.abort(new Error('WASM 下载超时')), 45000)
+      try {
+        const res = await fetch(resolvedWasmUrl, { credentials: 'same-origin', signal: abort.signal })
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        const total = Number(res.headers.get('content-length')) || 0
+        if (!res.body) {
+          const buf = await res.arrayBuffer()
+          clearTimeout(timer)
+          return buf
+        }
+        const reader = res.body.getReader()
+        const chunks: Uint8Array[] = []
+        let loaded = 0
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          if (value) {
+            chunks.push(value)
+            loaded += value.byteLength
+            if (total > 0) {
+              const percent = Math.min(99, Math.round((loaded / total) * 100))
+              const mbLoaded = (loaded / 1048576).toFixed(1)
+              const mbTotal = (total / 1048576).toFixed(1)
+              scope.postMessage({
+                type: 'engine_progress',
+                percent,
+                text: `下载引擎 ${percent}% (${mbLoaded}/${mbTotal} MB)`,
+              })
+            } else {
+              scope.postMessage({
+                type: 'engine_progress',
+                percent: 0,
+                text: `下载引擎 ${(loaded / 1048576).toFixed(1)} MB`,
+              })
+            }
+          }
+        }
+        clearTimeout(timer)
+        const merged = new Uint8Array(loaded)
+        let offset = 0
+        for (const chunk of chunks) {
+          merged.set(chunk, offset)
+          offset += chunk.byteLength
+        }
+        try {
+          if (typeof caches !== 'undefined') {
+            const cache = await caches.open(cacheName)
+            await cache.put(
+              resolvedWasmUrl,
+              new Response(merged.buffer, { headers: { 'Content-Type': 'application/wasm' } }),
+            )
+          }
+        } catch {
+          // Ignore cache write quota errors.
+        }
+        return merged.buffer
+      } catch (err) {
+        clearTimeout(timer)
+        lastError = err
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error(String(lastError))
+  }
   const ensureMuPDF = () => {
     if (!mupdfPromise) {
-      mupdfPromise = import('mupdf').catch((err: unknown) => {
+      mupdfPromise = (async () => {
+        const wasmBytes = await loadWasmBytes()
+        scope.$libmupdf_wasm_Module = {
+          locateFile: () => resolvedWasmUrl,
+          wasmBinary: new Uint8Array(wasmBytes),
+        } as typeof scope.$libmupdf_wasm_Module
+        scope.postMessage({ type: 'engine_progress', percent: 100, text: '正在初始化引擎…' })
+        return import('mupdf')
+      })().catch((err: unknown) => {
         mupdfPromise = null
         throw err
       })
@@ -75,6 +163,18 @@ try {
       return
     }
     if (event.data.type !== 'convertCached') {
+      if (event.data.type === 'probe') {
+        try {
+          await ensureMuPDF()
+        } catch {
+          scope.postMessage({
+            type: 'probe_error',
+            id: event.data.id,
+            error: '无法预检 PDF，转换时将再次检查。',
+          })
+          return
+        }
+      }
       originalHandler?.(event)
       return
     }

@@ -44,6 +44,8 @@ type PdfMessage = {
   type: string
   id?: number
   needsPassword?: boolean
+  percent?: number
+  text?: string
   progress?: { index: number; name: string; stage: string; page: number; pages: number }
   result?: PdfResult
   bytes?: Uint8Array
@@ -77,6 +79,7 @@ let exportTimer: ReturnType<typeof setTimeout> | null = null
 let activeConversion: { batch: PdfEntry[]; outcomes: Map<number, string> } | null = null
 let activeExport: { current: PdfResult; epoch: number } | null = null
 const engineStatus = ref<'loading' | 'ready' | 'error'>('loading')
+const engineProgressText = ref('引擎加载中…')
 
 function clearPendingProbes(detail = '密码预检未完成；可直接转换，遇到加密文件时再输入密码') {
   if (probeTimer) clearTimeout(probeTimer)
@@ -124,19 +127,39 @@ function resetResult() {
 function ensurePdfWorker(): Worker {
   if (pdfWorker) return pdfWorker
   engineStatus.value = 'loading'
+  engineProgressText.value = '引擎加载中…'
   const worker = new Worker(new URL('../workers/bank-pdf.worker.ts', import.meta.url), { type: 'module' })
   pdfWorker = worker
   worker.onmessage = (event: MessageEvent<PdfMessage>) => {
     if (pdfWorker !== worker) return
     const data = event.data
+    if (data.type === 'engine_progress') {
+      engineStatus.value = 'loading'
+      if (data.text) engineProgressText.value = data.text
+      return
+    }
     if (data.type === 'ready') {
       engineStatus.value = 'ready'
+      engineProgressText.value = '引擎就绪'
+      for (const entry of entries.value) {
+        if (entry.needsPassword === 'unknown') {
+          entry.needsPassword = null
+          entry.detail = '正在检查密码要求…'
+          try {
+            worker.postMessage({ type: 'probe', id: entry.id, file: entry.file })
+          } catch {
+            entry.needsPassword = 'unknown'
+            entry.detail = '无法预检，转换时再次检查'
+          }
+        }
+      }
       return
     }
     if (data.type === 'init_error') {
       engineStatus.value = 'error'
-      clearPendingProbes('PDF 解析引擎加载失败，请刷新或重试')
-      if (activeConversion || activeExport) message.value = data.error || 'PDF 解析模块加载失败，请刷新页面后重试。'
+      engineProgressText.value = '引擎加载失败'
+      clearPendingProbes('PDF 解析引擎加载失败，请点击重试')
+      message.value = data.error || 'PDF 解析模块加载失败，请点击重试。'
       stopWorker()
       return
     }
@@ -254,7 +277,7 @@ function addFiles(files: FileList | File[]) {
     }
   }
   if (entries.value.some((entry) => entry.needsPassword === null) && !probeTimer)
-    probeTimer = setTimeout(() => clearPendingProbes(), 45000)
+    probeTimer = setTimeout(() => clearPendingProbes(), 90000)
   message.value =
     incoming.length > pdfs.length
       ? '已忽略非 PDF 文件；其他文件已追加。'
@@ -549,8 +572,17 @@ onBeforeUnmount(() => {
             ? '引擎就绪'
             : engineStatus === 'error'
               ? '引擎异常'
-              : '引擎加载中…'
+              : engineProgressText
         }}
+        <button
+          v-if="engineStatus === 'error'"
+          class="text-button"
+          type="button"
+          style="margin-left: 6px; padding: 0"
+          @click="ensurePdfWorker()"
+        >
+          重试
+        </button>
       </span>
     </div>
     <div v-if="store.mode === 'demo'" class="notice">
