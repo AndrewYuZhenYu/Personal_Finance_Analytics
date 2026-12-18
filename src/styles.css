@@ -1942,19 +1942,23 @@ label textarea {
 .merchant-confirm-list h3 { margin: 0 0 6px; }
 .merchant-confirm-list > p { margin: 0 0 14px; }
 .merchant-confirm-row {
-  display: grid;
-  grid-template-columns: minmax(160px, 1fr) minmax(150px, 210px) auto auto;
-  gap: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 14px;
   align-items: center;
   border-top: 1px solid var(--line);
-  padding: 12px 0;
+  padding: 14px 0;
+}
+.merchant-confirm-row > div:first-child {
+  flex: 1 1 200px;
+  min-width: 0;
 }
 .merchant-confirm-row:last-child { padding-bottom: 0; }
 .merchant-confirm-row strong,
 .merchant-confirm-row small { display: block; overflow-wrap: anywhere; }
 .merchant-confirm-row small { color: var(--muted); margin-top: 4px; }
-.merchant-confirm-row select { width: 100%; }
-.merchant-confirm-row .checkbox { margin: 0; align-items: center; white-space: nowrap; }
+.merchant-confirm-row select { flex: 0 1 230px; min-width: 180px; max-width: 100%; }
+.merchant-confirm-row .checkbox { margin: 0; align-items: center; }
 @media (max-width: 760px) {
   .merchant-confirm-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
   .merchant-confirm-row > div { grid-column: 1 / -1; }

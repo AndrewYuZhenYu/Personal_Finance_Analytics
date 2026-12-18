@@ -293,6 +293,7 @@ async function reviewQuality(txId: string) {
   const tags = store.ledger.annotations.find((a) => a.txId === txId)?.tags ?? []
   await store.updateAnnotation(txId, { tags: [...new Set([...tags, 'quality-reviewed'])] })
 }
+const merchantOrder = new Map<string, number>()
 const pendingMerchantGroups = computed(() => {
   const groups = new Map<string, { key: string; count: number; amount: Decimal; ids: string[] }>()
   for (const row of scopedPendingRows.value) {
@@ -476,7 +477,6 @@ watch(
     merchantDetailPage.value = Math.min(merchantDetailPage.value, Math.max(1, Math.ceil(count / 50)))
   },
 )
-const merchantOrder = new Map<string, number>()
 function resultMessage(result: {
   succeeded: string[]
   conflicts: string[]
@@ -2045,7 +2045,7 @@ function openDrillTransaction(tx: Transaction) {
                   >
                     {{ currency }}
                   </option></select
-                ><input v-model="pendingSearch" placeholder="搜索全部待分类支出" /><label
+                ><input v-model="pendingSearch" placeholder="搜索全部待分类支出" /><label class="checkbox"
                   ><input v-model="pendingUnrecognized" type="checkbox" />仅无法辨认商户</label
                 >
               </div>
@@ -2108,7 +2108,9 @@ function openDrillTransaction(tx: Transaction) {
                       <strong>{{ store.ledger.settings.privacy ? '••••' : group.key }}</strong><small
                         >{{ group.count }} 笔 · {{ amount(group.amount) }}</small
                       ><button
+                        class="text-button"
                         type="button"
+                        style="padding-left: 0; margin-top: 4px"
                         :disabled="
                           merchantSaving[group.key] ||
                           ownerNameSaving ||
