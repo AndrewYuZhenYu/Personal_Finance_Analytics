@@ -34,6 +34,7 @@ const data = computed(() =>
 const seriesColumns = computed(() => [
   ...new Set(data.value.rows.flatMap((row) => Object.keys(row.series ?? {}))),
 ])
+const cardElement = ref<HTMLElement | null>(null)
 const element = ref<HTMLDivElement | null>(null)
 const full = ref(false),
   showTable = ref(false),
@@ -44,6 +45,16 @@ let instance: echarts.ECharts | null = null
 let observer: ResizeObserver | null = null
 let visibleObserver: IntersectionObserver | null = null
 const renderError = ref('')
+let unmounted = false,
+  renderScheduled = false
+function scheduleRender() {
+  if (unmounted || renderScheduled) return
+  renderScheduled = true
+  void nextTick(() => {
+    renderScheduled = false
+    if (!unmounted) render()
+  })
+}
 let zoomState: Partial<Record<'x' | 'y', { start: number; end: number }>> = {}
 let instanceTheme: 'light' | 'dark' | null = null
 const darkColors: Record<string, string> = {
@@ -140,7 +151,8 @@ function selectSeries(index: number, name: string) {
   })
 }
 function captureZoom() {
-  const current = instance?.getOption() as
+  if (!instance || !ready.value || instance.isDisposed()) return
+  const current = instance.getOption() as
     { dataZoom?: { xAxisIndex?: unknown; yAxisIndex?: unknown; start?: number; end?: number }[] } | undefined
   for (const zoom of current?.dataZoom ?? []) {
     const value = { start: zoom.start ?? 0, end: zoom.end ?? 100 }
@@ -149,7 +161,7 @@ function captureZoom() {
   }
 }
 function render() {
-  if (!visible.value && !full.value) return
+  if (unmounted || (!visible.value && !full.value)) return
   if (!element.value || !data.value.option || props.privacy) {
     instance?.dispose()
     instance = null
@@ -157,101 +169,107 @@ function render() {
     instanceTheme = null
     return
   }
-  const theme = props.ledger.settings.theme
-  if (instance && instanceTheme !== theme) {
-    captureZoom()
-    instance.dispose()
-    instance = null
-    ready.value = false
-  }
-  captureZoom()
-  if (!instance) {
-    instance = echarts.init(element.value, undefined, { renderer: 'canvas' })
-    instanceTheme = theme
-    instance.on('click', (p) => {
-      const datum = p.data as { id?: string } | undefined
-      const value = Array.isArray(p.value) ? p.value : null
-      const label =
-        props.id === 'C24' && value ? `${value[1]}-${value[0]}` : String(p.name || (value ? value[0] : ''))
-      const row = data.value.rows.find((row) => row.label === label) ?? data.value.rows[p.dataIndex]
-      emit('point', {
-        chartId: props.id,
-        statKey: row?.statKey ?? label,
-        label,
-        seriesName: p.seriesName,
-        seriesId: String((p as unknown as { seriesId?: string }).seriesId ?? ''),
-        dataIndex: p.dataIndex,
-        key: datum?.id ?? row?.key,
-        value: typeof p.value === 'number' ? p.value : value ? Number(value.at(-1)) : undefined,
-      })
-    })
-  }
-  const option = interactiveOption(data.value.option)
-  if (Array.isArray(option.dataZoom))
-    option.dataZoom = option.dataZoom.map((zoom) => {
-      const z = zoom as { xAxisIndex?: unknown; yAxisIndex?: unknown }
-      return {
-        ...zoom,
-        ...(z.xAxisIndex != null ? zoomState.x : z.yAxisIndex != null ? zoomState.y : undefined),
-      }
-    })
+  // Visibility belongs to the card; the canvas may still have no layout while a parent is hidden.
+  if (!element.value.clientWidth || !element.value.clientHeight) return
   try {
+    const theme = props.ledger.settings.theme
+    if (instance && instanceTheme !== theme) {
+      captureZoom()
+      instance.dispose()
+      instance = null
+      ready.value = false
+    }
+    captureZoom()
+    if (!instance) {
+      instance = echarts.init(element.value, undefined, { renderer: 'canvas' })
+      instanceTheme = theme
+      instance.on('click', (p) => {
+        const datum = p.data as { id?: string } | undefined
+        const value = Array.isArray(p.value) ? p.value : null
+        const label =
+          props.id === 'C24' && value ? `${value[1]}-${value[0]}` : String(p.name || (value ? value[0] : ''))
+        const row = data.value.rows.find((row) => row.label === label) ?? data.value.rows[p.dataIndex]
+        emit('point', {
+          chartId: props.id,
+          statKey: row?.statKey ?? label,
+          label,
+          seriesName: p.seriesName,
+          seriesId: String((p as unknown as { seriesId?: string }).seriesId ?? ''),
+          dataIndex: p.dataIndex,
+          key: datum?.id ?? row?.key,
+          value: typeof p.value === 'number' ? p.value : value ? Number(value.at(-1)) : undefined,
+        })
+      })
+    }
+    const option = interactiveOption(data.value.option)
+    if (Array.isArray(option.dataZoom))
+      option.dataZoom = option.dataZoom.map((zoom) => {
+        const z = zoom as { xAxisIndex?: unknown; yAxisIndex?: unknown }
+        return {
+          ...zoom,
+          ...(z.xAxisIndex != null ? zoomState.x : z.yAxisIndex != null ? zoomState.y : undefined),
+        }
+      })
     instance.setOption(theme === 'dark' ? darkOption(option) : option, { notMerge: true })
     renderError.value = ''
     ready.value = true
   } catch {
     renderError.value = '图表绘制失败，可重试或打开数据表查看。'
-    instance.dispose()
+    instance?.dispose()
     instance = null
     ready.value = false
     instanceTheme = null
     return
   }
-  nextTick(() => instance?.resize())
+  void nextTick(() => {
+    if (!unmounted && instance && !instance.isDisposed()) instance.resize()
+  })
 }
-watch(
-  [data, () => props.privacy, full, zoomAxis, () => props.ledger.settings.theme],
-  () => nextTick(render),
-  {
-    deep: true,
-  },
-)
+watch([data, () => props.privacy, full, zoomAxis, () => props.ledger.settings.theme], scheduleRender, {
+  deep: true,
+})
 watch(zoomAxis, () => {
   zoomState = {}
   instance?.dispatchAction({ type: 'dataZoom', start: 0, end: 100 })
 })
 onMounted(() => {
-  if (element.value) {
-    if (typeof IntersectionObserver !== 'undefined') {
-      visibleObserver = new IntersectionObserver(
-        (entries) => {
-          visible.value = entries.some((entry) => entry.isIntersecting)
-          if (visible.value) render()
-          else if (instance && !full.value) {
-            captureZoom()
-            instance.dispose()
-            instance = null
-            ready.value = false
-            instanceTheme = null
-          }
-        },
-        { rootMargin: '200px' },
-      )
-      visibleObserver.observe(element.value)
-    } else {
-      visible.value = true
-      render()
-    }
-    if (typeof ResizeObserver !== 'undefined') {
-      observer = new ResizeObserver(() => instance?.resize())
-      observer.observe(element.value)
-    }
+  // The canvas starts display:none until a dataset exists. Observe the card instead,
+  // otherwise initial visibility can never unlock the lazy dataset.
+  if (cardElement.value && typeof IntersectionObserver !== 'undefined') {
+    visibleObserver = new IntersectionObserver(
+      (entries) => {
+        if (unmounted) return
+        visible.value = entries.some((entry) => entry.isIntersecting)
+        if (visible.value || full.value) scheduleRender()
+        else if (instance) {
+          captureZoom()
+          instance.dispose()
+          instance = null
+          ready.value = false
+          instanceTheme = null
+        }
+      },
+      { rootMargin: '200px' },
+    )
+    visibleObserver.observe(cardElement.value)
+  } else {
+    visible.value = true
+    scheduleRender()
+  }
+  if (typeof ResizeObserver !== 'undefined') {
+    // Re-entering a hidden tab or opening fullscreen gives the canvas its size.
+    observer = new ResizeObserver(scheduleRender)
+    if (cardElement.value) observer.observe(cardElement.value)
+    if (element.value) observer.observe(element.value)
   }
 })
 onBeforeUnmount(() => {
+  unmounted = true
   visibleObserver?.disconnect()
   observer?.disconnect()
   instance?.dispose()
+  instance = null
+  ready.value = false
 })
 function exportPng() {
   if (!instance || props.privacy) return
@@ -289,6 +307,7 @@ function exportCsv() {
 
 <template>
   <article
+    ref="cardElement"
     tabindex="-1"
     @keydown.esc="full = false"
     class="chart-card"
