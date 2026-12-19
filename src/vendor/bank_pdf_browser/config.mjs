@@ -43,6 +43,12 @@ export const ALIASES = {
     "CCY"
   ],
   "amount": [
+    "收入/支出金额",
+    "支出/收入金额",
+    "收入/支出",
+    "支出/收入",
+    "收/支金额",
+    "支/收金额",
     "交易金额",
     "发生金额",
     "发生额",
@@ -380,6 +386,14 @@ export const BANKS = [
     [
       "广发银行",
       "China Guangfa Bank"
+    ]
+  ],
+  [
+    "南京银行",
+    [
+      "南京银行",
+      "Bank of Nanjing",
+      "Nanjing Bank"
     ]
   ]
 ];

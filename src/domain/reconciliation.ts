@@ -1,6 +1,7 @@
 import { getRefundState } from './refunds'
 import { deriveTransactionFacts } from './transactionFacts'
 import { addDays, daysBetween } from './dates'
+import { normalizeAccountKey } from './import'
 import { moneyDecimal } from './money'
 import Decimal from 'decimal.js'
 import type { Ledger, Transaction } from './types'
@@ -54,13 +55,21 @@ export function transferCandidates(ledger: Ledger): TransferCandidate[] {
       if (gap > 1) continue
       const toAccount = accounts.get(to.accountId)!,
         fromAccount = accounts.get(from.accountId)!
-      const identifiers = [...toAccount.sourceAccountKeys, toAccount.displayName].filter(Boolean)
-      const reverse = [...fromAccount.sourceAccountKeys, fromAccount.displayName].filter(Boolean)
+      const identifiers = [
+        ...toAccount.sourceAccountKeys.filter((x) => !x.startsWith('sha256:')),
+        toAccount.displayName,
+      ].filter(Boolean)
+      const reverse = [
+        ...fromAccount.sourceAccountKeys.filter((x) => !x.startsWith('sha256:')),
+        fromAccount.displayName,
+      ].filter(Boolean)
       const source = [from.counterpartyIdentifier, from.counterpartyName, from.summary].join(' ')
       const target = [to.counterpartyIdentifier, to.counterpartyName, to.summary].join(' ')
+      const sourceId = normalizeAccountKey(from.counterpartyIdentifier)
+      const targetId = normalizeAccountKey(to.counterpartyIdentifier)
       const matched =
-        identifiers.some((x) => x.length >= 4 && source.includes(x)) ||
-        reverse.some((x) => x.length >= 4 && target.includes(x))
+        identifiers.some((x) => x.length >= 4 && (source.includes(x) || (sourceId && sourceId === normalizeAccountKey(x)))) ||
+        reverse.some((x) => x.length >= 4 && (target.includes(x) || (targetId && targetId === normalizeAccountKey(x))))
       const selfHint = /本人|自己|同名|自有|储蓄转/.test(source + target)
       if (!matched && !selfHint) continue
       const reasons = [

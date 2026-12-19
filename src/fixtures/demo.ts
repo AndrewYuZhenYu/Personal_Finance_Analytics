@@ -27,8 +27,8 @@ export function demoLedger(): Ledger {
     {
       accountId: 'demo-a',
       bankName: '星河银行',
-      sourceAccountKeys: ['DEMO-A-0001'],
-      displayName: '星河 · 日常账户',
+      sourceAccountKeys: ['6222000000000001'],
+      displayName: '星河银行0001',
       accountType: 'bank',
       ownerType: 'self',
       active: true,
@@ -37,8 +37,8 @@ export function demoLedger(): Ledger {
     {
       accountId: 'demo-b',
       bankName: '青云银行',
-      sourceAccountKeys: ['DEMO-B-0002'],
-      displayName: '青云 · 储蓄账户',
+      sourceAccountKeys: ['6222000000000002'],
+      displayName: '青云银行0002',
       accountType: 'bank',
       ownerType: 'self',
       active: true,
@@ -47,8 +47,8 @@ export function demoLedger(): Ledger {
     {
       accountId: 'demo-usd',
       bankName: '星河银行',
-      sourceAccountKeys: ['DEMO-USD-003'],
-      displayName: '星河 · 美元账户',
+      sourceAccountKeys: ['6222000000000003'],
+      displayName: '星河银行0003',
       accountType: 'bank',
       ownerType: 'self',
       active: true,

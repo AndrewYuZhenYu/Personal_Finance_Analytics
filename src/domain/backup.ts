@@ -2,7 +2,7 @@ import { buildRefundIndex, transactionFactSignature } from './refunds'
 import { parseBusinessDate } from './dates'
 import { parseMoney, moneyDecimal, currencyScale } from './money'
 import { SCHEMA_VERSION, type Ledger, type Transaction } from './types'
-import { STANDARD_HEADERS } from './import'
+import { primaryAccountKey, STANDARD_HEADERS } from './import'
 
 export function validateBackup(input: unknown): Ledger {
   if (!input || typeof input !== 'object') throw new Error('备份不是 JSON 对象')
@@ -371,7 +371,7 @@ export async function exportStandardXlsx(
       tx.bookingDate,
       tx.transactionTime ?? '',
       account?.bankName ?? '',
-      account?.sourceAccountKeys[0] ?? '',
+      primaryAccountKey(account),
       tx.currency,
       excelMoney(tx.amount),
       tx.balance ? excelMoney(tx.balance) : null,

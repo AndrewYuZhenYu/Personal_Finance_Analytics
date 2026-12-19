@@ -192,6 +192,7 @@ try {
         sourceHash?: string
         file: File
         password?: string
+        account?: string
         cached?: Awaited<ReturnType<typeof convertBankPdfs>>
       }[]
       const report = newReport(),
@@ -228,11 +229,14 @@ try {
         }
         const converted =
           input.cached ??
-          (await convertBankPdfs([{ name: input.file.name, bytes: bytes!, password: input.password }], {
-            xlsx: false,
-            onProgress: (progress) =>
-              scope.postMessage({ type: 'progress', requestId, progress: { ...progress, index } }),
-          }))
+          (await convertBankPdfs(
+            [{ name: input.file.name, bytes: bytes!, password: input.password, account: input.account }],
+            {
+              xlsx: false,
+              onProgress: (progress) =>
+                scope.postMessage({ type: 'progress', requestId, progress: { ...progress, index } }),
+            },
+          ))
         if (input.cached)
           scope.postMessage({
             type: 'progress',

@@ -1,5 +1,6 @@
 import {
   bankReferenceIdentity,
+  extractAccountTail,
   sameReferenceFacts,
   importPlanHash,
   sourceTransactionId,
@@ -135,6 +136,12 @@ const names = [
   'settings',
   'refundAllocations',
 ] as const
+function cloudAccountKey(key: string): string {
+  return key.startsWith('sha256:') ? key : extractAccountTail(key) || key.slice(-4)
+}
+function sanitizeCloudAccountKeys(keys: string[]): string[] {
+  return [...new Set(keys.map(cloudAccountKey).filter(Boolean))]
+}
 function cleanTx(tx: Transaction): Transaction {
   return {
     ...tx,
@@ -430,15 +437,13 @@ export async function commitCloudImport(
     if (rows.some((row) => row.tx?.accountId === account.accountId))
       accountsBatch.set(doc(db, 'users', uid, 'accounts', account.accountId), {
         ...account,
-        sourceAccountKeys: account.sourceAccountKeys.map((key) =>
-          key.startsWith('sha256:') ? key : key.slice(-4),
-        ),
+        sourceAccountKeys: sanitizeCloudAccountKeys(account.sourceAccountKeys),
       })
   await accountsBatch.commit()
   const bindingsByAccount = new Map<string, string[]>()
   for (const binding of preview.bindings) {
     const keys = bindingsByAccount.get(binding.accountId) ?? []
-    keys.push(binding.sourceKey.startsWith('sha256:') ? binding.sourceKey : binding.sourceKey.slice(-4))
+    keys.push(cloudAccountKey(binding.sourceKey))
     bindingsByAccount.set(binding.accountId, keys)
   }
   for (const [accountId, keys] of bindingsByAccount)
@@ -905,9 +910,7 @@ export async function saveCloudMetadata(
       a.accountId,
       {
         ...a,
-        sourceAccountKeys: a.sourceAccountKeys.map((key) =>
-          key.startsWith('sha256:') ? key : key.slice(-4),
-        ),
+        sourceAccountKeys: sanitizeCloudAccountKeys(a.sourceAccountKeys),
       },
     ])
   for (const c of ledger.categories) all.push(['categories', c.categoryId, c])

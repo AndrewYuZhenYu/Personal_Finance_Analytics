@@ -8,12 +8,22 @@ import { parseBusinessDate } from '../../src/domain/dates'
 import { parseMoney } from '../../src/domain/money'
 import {
   accountIdFor,
+  attachAccountDigests,
+  buildImportPreview,
+  defaultAccountDisplayName,
   matchImportRows,
   parseWorkbook,
   STANDARD_HEADERS,
   transactionFingerprint,
   type PreviewRow,
 } from '../../src/domain/import'
+import {
+  accountCandidates,
+  accountReportValue,
+  maskAgrees,
+  normalizeOwnAccount,
+  resolveAccount,
+} from '../../src/vendor/bank_pdf_browser/core.mjs'
 import { latestBalanceTransaction } from '../../src/domain/balances'
 import {
   balanceChecks,
@@ -270,6 +280,114 @@ describe('统一统计引擎', () => {
   })
 })
 describe('Excel 合同与去重', () => {
+  it('完整卡号唯一识别归类，同银行同尾号不同卡号不误合并，默认名称为银行名+后四位', async () => {
+    expect(defaultAccountDisplayName('兴业银行', '622908323242017598')).toBe('兴业银行7598')
+    expect(defaultAccountDisplayName('招商银行', '6214833761628513')).toBe('招商银行8513')
+    const { ledger } = sample()
+    ledger.accounts = [
+      {
+        accountId: 'cib-1',
+        bankName: '兴业银行',
+        sourceAccountKeys: ['622908323242017598'],
+        displayName: '兴业银行7598',
+        accountType: 'bank',
+        ownerType: 'self',
+        active: true,
+        createdAt: '2026-01-01',
+      },
+    ]
+    expect(accountIdFor('兴业银行', '622908323242017598', ledger.accounts)).toBe('cib-1')
+    expect(accountIdFor('兴业银行', '622908999999997598', ledger.accounts)).toBeNull()
+    const first = await attachAccountDigests(
+      buildImportPreview(
+        [
+          {
+            sourceRow: 2,
+            values: {
+              记账日期: '2026-10-22',
+              所属银行: '兴业银行',
+              账户标识: '622908323242017598',
+              币种: 'CNY',
+              交易金额: '-1.50',
+              交易后余额: '1930.51',
+              交易摘要: '快捷支付',
+            },
+            original: { 账户标识: '622908323242017598' },
+          },
+        ],
+        'h1',
+        emptyLedger(),
+      ),
+      emptyLedger(),
+    )
+    expect(first.accounts[0]?.displayName).toBe('兴业银行7598')
+    const cloudAccount = {
+      ...first.accounts[0]!,
+      sourceAccountKeys: first.accounts[0]!.sourceAccountKeys.map((k) =>
+        k.startsWith('sha256:') ? k : k.slice(-4),
+      ),
+    }
+    const cloudLedger = { ...emptyLedger(), accounts: [cloudAccount] }
+    const sameCard = await attachAccountDigests(
+      buildImportPreview(
+        [
+          {
+            sourceRow: 2,
+            values: {
+              记账日期: '2026-10-23',
+              所属银行: '兴业银行',
+              账户标识: '622908323242017598',
+              币种: 'CNY',
+              交易金额: '-5.00',
+              交易后余额: '1925.51',
+              交易摘要: '快捷支付',
+            },
+            original: { 账户标识: '622908323242017598' },
+          },
+        ],
+        'h2',
+        cloudLedger,
+      ),
+      cloudLedger,
+    )
+    expect(sameCard.accounts).toHaveLength(0)
+    expect(sameCard.rows[0]?.tx?.accountId).toBe(cloudAccount.accountId)
+    const otherCardSameTail = await attachAccountDigests(
+      buildImportPreview(
+        [
+          {
+            sourceRow: 2,
+            values: {
+              记账日期: '2026-10-23',
+              所属银行: '兴业银行',
+              账户标识: '622908999999997598',
+              币种: 'CNY',
+              交易金额: '-5.00',
+              交易后余额: '100.00',
+              交易摘要: '快捷支付',
+            },
+            original: { 账户标识: '622908999999997598' },
+          },
+        ],
+        'h3',
+        cloudLedger,
+      ),
+      cloudLedger,
+    )
+    expect(otherCardSameTail.accounts).toHaveLength(1)
+    expect(otherCardSameTail.rows[0]?.tx?.accountId).not.toBe(cloudAccount.accountId)
+  })
+  it('PDF 浏览器引擎 v2.4.2 账户识别与完整卡号归一化', () => {
+    expect(normalizeOwnAccount('6229 0832 3242 0175 98')).toBe('622908323242017598')
+    expect(normalizeOwnAccount('2026-10-09')).toBe('')
+    expect(maskAgrees('6229****7598', '622908323242017598')).toBe(true)
+    expect(maskAgrees('6214****7598', '622908323242017598')).toBe(false)
+    const candidates = accountCandidates(
+      '银行卡号：622908323242017598\n对方账号：6214833761628513\n账号：6229****7598',
+    )
+    expect(resolveAccount(candidates)).toEqual(['622908323242017598', 'detected'])
+    expect(accountReportValue('622908323242017598')).toBe('尾号7598')
+  })
   it('按银行和唯一尾号自动复用已有账户，拒绝同银行尾号冲突', () => {
     const { ledger } = sample()
     ledger.accounts[0].bankName = '中国银行'

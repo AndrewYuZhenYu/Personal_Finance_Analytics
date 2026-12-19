@@ -100,7 +100,7 @@ test('本地导入、分类与统计更新', async ({ page }) => {
     buffer: Buffer.from(buffer),
   })
   await page.getByRole('button', { name: '开始预检' }).click()
-  await expect(page.getByText('虚构银行 · 0001')).toBeVisible()
+  await expect(page.getByText('虚构银行0001')).toBeVisible()
   await page.getByRole('button', { name: '查看去重与明细' }).click()
   await expect(page.getByText('新增', { exact: true }).first()).toBeVisible()
   await page.getByRole('button', { name: '确认导入所选记录' }).click()

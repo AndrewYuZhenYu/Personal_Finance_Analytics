@@ -2,12 +2,15 @@
 import { onBeforeUnmount, onMounted, ref, watch, nextTick, markRaw } from 'vue'
 import { Upload } from 'lucide-vue-next'
 import { type ImportResult, type StandardRecord } from '../domain/import'
+import { VERSION as PDF_ENGINE_VERSION, normalizeOwnAccount } from '../vendor/bank_pdf_browser/core.mjs'
 import { useLedgerStore } from '../stores/ledger'
 
 type PdfEntry = {
   id: number
   file: File
   password: string
+  account: string
+  needsAccount: boolean
   needsPassword: boolean | 'unknown' | null
   state: string
   detail: string
@@ -17,7 +20,15 @@ type PdfEntry = {
   cached?: { rows: unknown[]; report: PdfReport; requiresReview: boolean }
 }
 type PdfReport = {
-  files: { file: string; status: string; parsed?: number; unparsed?: number; error?: string }[]
+  files: {
+    file: string
+    status: string
+    parsed?: number
+    unparsed?: number
+    error?: string
+    account?: string
+    account_status?: string
+  }[]
   summary: { exported: number; duplicate_files: number; failed_files: number }
   issues?: unknown[]
 }
@@ -284,6 +295,8 @@ function addFiles(files: FileList | File[]) {
       id: ++serial,
       file,
       password: '',
+      account: '',
+      needsAccount: false,
       needsPassword: null,
       state: '',
       detail: '正在检查密码要求…',
@@ -319,13 +332,19 @@ function dropFiles(event: DragEvent) {
 function removeFile(id: number) {
   if (busy.value || importing.value) return
   const entry = entries.value.find((item) => item.id === id)
-  if (entry) entry.password = ''
+  if (entry) {
+    entry.password = ''
+    entry.account = ''
+  }
   entries.value = entries.value.filter((item) => item.id !== id)
   resetResult()
 }
 function clearFiles() {
   if (busy.value || importing.value) return
-  for (const entry of entries.value) entry.password = ''
+  for (const entry of entries.value) {
+    entry.password = ''
+    entry.account = ''
+  }
   entries.value = []
   clearPendingProbes()
   resetResult()
@@ -369,11 +388,18 @@ function finishResult(batch: PdfEntry[], outcomes: Map<number, string>, converte
     entry.state = state
     entry.parsed = report?.parsed ?? 0
     entry.unparsed = report?.unparsed ?? 0
+    const accountNeedsInput =
+      report?.account_status === 'missing' ||
+      report?.account_status === 'masked' ||
+      report?.account_status === 'manual_mismatch'
+    entry.needsAccount = accountNeedsInput
     entry.detail =
       state === 'review'
-        ? `已提取 ${entry.parsed} 笔，异常 ${entry.unparsed} 条；请核对`
+        ? accountNeedsInput
+          ? `已提取 ${entry.parsed} 笔，缺少完整本方卡号/账号，请补充后重新转换`
+          : `已提取 ${entry.parsed} 笔，异常 ${entry.unparsed} 条；请核对`
         : state === 'ok'
-          ? `转换成功 · ${entry.parsed} 笔`
+          ? `转换成功 · ${entry.parsed} 笔${report?.account ? ` · ${report.account}` : ''}`
           : state === 'duplicate'
             ? '重复文件，已跳过'
             : state === 'wrong_password'
@@ -399,6 +425,20 @@ function finishResult(batch: PdfEntry[], outcomes: Map<number, string>, converte
 }
 function startConversion() {
   if (busy.value || !entries.value.length) return
+  const invalidAccount = entries.value.find((entry) => {
+    const raw = entry.account.trim()
+    return raw && !/^\d{8,30}$/.test(normalizeOwnAccount(raw))
+  })
+  if (invalidAccount) {
+    invalidAccount.detail = '请输入 8–30 位完整数字卡号/账号，不能使用尾号、掩码或别名'
+    message.value = invalidAccount.detail
+    void nextTick(() => {
+      const input = document.getElementById(`pdf-account-${invalidAccount.id}`)
+      input?.scrollIntoView({ block: 'center' })
+      input?.focus()
+    })
+    return
+  }
   const missing = entries.value.filter(
     (entry) => entry.needsPassword === true && !entry.password && !entry.cached,
   )
@@ -439,6 +479,7 @@ function startConversion() {
         id: entry.id,
         file: entry.file,
         password: entry.password || undefined,
+        account: entry.account.trim() || undefined,
         sourceHash: entry.sourceHash,
         cached: entry.cached ? entry.cached : undefined,
       })),
@@ -579,7 +620,10 @@ watch(
 )
 onBeforeUnmount(() => {
   stopWorker()
-  for (const entry of entries.value) entry.password = ''
+  for (const entry of entries.value) {
+    entry.password = ''
+    entry.account = ''
+  }
 })
 </script>
 
@@ -592,7 +636,7 @@ onBeforeUnmount(() => {
         <p>在浏览器本地转换 PDF，再进入现有财务数据库预检；原文件和密码不会上传。</p>
       </div>
       <span class="step-indicator">
-        v2.4.0-js.2 ·
+        v{{ PDF_ENGINE_VERSION }} ·
         {{
           engineStatus === 'ready'
             ? '引擎就绪'
@@ -658,6 +702,18 @@ onBeforeUnmount(() => {
           :aria-label="`${entry.file.name} 的打开密码`"
           :placeholder="entry.needsPassword === true ? '必填：PDF 打开密码' : '如有需要，输入密码'"
           :disabled="busy || importing"
+        />
+        <input
+          v-if="entry.needsAccount"
+          :id="`pdf-account-${entry.id}`"
+          v-model="entry.account"
+          type="text"
+          inputmode="numeric"
+          autocomplete="off"
+          :aria-label="`${entry.file.name} 的完整卡号或账号`"
+          placeholder="补充 8–30 位完整卡号/账号"
+          :disabled="busy || importing"
+          @input="entry.cached = undefined"
         />
         <button class="ghost" type="button" :disabled="busy || importing" @click="removeFile(entry.id)">
           移除

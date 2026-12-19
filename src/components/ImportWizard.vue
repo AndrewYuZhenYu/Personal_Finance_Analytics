@@ -700,7 +700,7 @@ async function commit() {
       <fieldset :disabled="committing || loading" class="import-lock">
         <div v-if="(step === 1 || (generated && step === 2)) && preview">
           <div v-for="account in preview.accounts" :key="account.accountId" class="setting-row">
-            <span>新账户：{{ account.bankName }} · {{ account.displayName }}</span
+            <span>新账户：{{ account.displayName.startsWith(account.bankName) ? account.displayName : `${account.bankName} · ${account.displayName}` }}</span
             ><select v-model="bindingTargets[account.accountId]">
               <option value="">保留为新账户</option>
               <option

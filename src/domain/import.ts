@@ -99,6 +99,7 @@ export type ImportResult = {
 }
 export type PreviewRow = {
   sourceId?: string
+  sourceAccountKey?: string
   matchedTxId?: string
   uniqueReference?: boolean
   sourceRow: number
@@ -183,6 +184,8 @@ const BANK_ALIASES: Record<string, string> = {
   平安: '平安银行',
   广发: '广发银行',
   华夏: '华夏银行',
+  北京: '北京银行',
+  南京: '南京银行',
 }
 export function normalizeBank(value: string) {
   const cleaned = normalizeText(value)
@@ -193,8 +196,41 @@ export function normalizeBank(value: string) {
 export function normalizeAccountKey(value: string) {
   return normalizeText(value)
     .replace(/[\s·-]/g, '')
-    .replace(/＊/g, '*')
+    .replace(/[＊×•●]/g, '*')
     .toUpperCase()
+}
+export function isFullAccountNumber(value: string): boolean {
+  return /^\d{8,30}$/.test(normalizeAccountKey(value))
+}
+export function maskAccountAgrees(mask: string, full: string): boolean {
+  const normalizedMask = normalizeAccountKey(mask).replace(/X/g, '*')
+  const normalizedFull = normalizeAccountKey(full)
+  if (!normalizedMask.includes('*')) return normalizedMask === normalizedFull
+  if (normalizedMask.length === normalizedFull.length) {
+    for (let i = 0; i < normalizedMask.length; i++) {
+      if (normalizedMask[i] !== '*' && normalizedMask[i] !== normalizedFull[i]) return false
+    }
+    return true
+  }
+  const parts = normalizedMask.match(/\*+|[0-9]+/g) ?? []
+  if (!parts.length) return false
+  const pattern = parts
+    .map((part) => (part.startsWith('*') ? '[0-9]+' : part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+    .join('')
+  return new RegExp(`^${pattern}$`).test(normalizedFull)
+}
+export function defaultAccountDisplayName(bankName: string, accountKey: string): string {
+  const bank = normalizeText(bankName)
+  const tail = extractAccountTail(accountKey) || normalizeAccountKey(accountKey).slice(-4)
+  return tail ? `${bank}${tail}` : bank
+}
+export function primaryAccountKey(account?: Pick<Account, 'sourceAccountKeys'> | null): string {
+  if (!account?.sourceAccountKeys?.length) return ''
+  return (
+    account.sourceAccountKeys.find((key) => isFullAccountNumber(key)) ??
+    account.sourceAccountKeys.find((key) => !key.startsWith('sha256:')) ??
+    ''
+  )
 }
 export async function readWorkbook(
   file: File,
@@ -235,7 +271,9 @@ export function accountIdFor(
   const source = normalizeAccountKey(key)
   const sameBank = accounts.filter((account) => normalizeBank(account.bankName) === bankName)
   const exact = sameBank.filter((account) =>
-    account.sourceAccountKeys.some((value) => normalizeAccountKey(value) === source),
+    account.sourceAccountKeys.some(
+      (value) => !value.startsWith('sha256:') && normalizeAccountKey(value) === source,
+    ),
   )
   if (exact.length >= 1) return pickUniqueActiveAccount(exact, transactions)?.accountId ?? null
   const tail = extractAccountTail(key)
@@ -250,7 +288,31 @@ export function accountIdFor(
       )
     }),
   )
-  return pickUniqueActiveAccount(suffixMatches, transactions)?.accountId ?? null
+  if (isFullAccountNumber(source)) {
+    if (suffixMatches.length !== 1) return null
+    const candidate = suffixMatches[0]!
+    if (
+      candidate.sourceAccountKeys.some(
+        (value) => value.startsWith('sha256:') || isFullAccountNumber(value),
+      )
+    ) {
+      return null
+    }
+    const maskedKeys = candidate.sourceAccountKeys.filter(
+      (value) => !value.startsWith('sha256:') && normalizeAccountKey(value).includes('*'),
+    )
+    if (maskedKeys.length && !maskedKeys.some((mask) => maskAccountAgrees(mask, source))) {
+      return null
+    }
+    return candidate.accountId
+  }
+  const eligible = source.includes('*')
+    ? suffixMatches.filter((account) => {
+        const fullKeys = account.sourceAccountKeys.filter((value) => isFullAccountNumber(value))
+        return !fullKeys.length || fullKeys.some((full) => maskAccountAgrees(source, full))
+      })
+    : suffixMatches
+  return pickUniqueActiveAccount(eligible, transactions)?.accountId ?? null
 }
 export function transactionFingerprint(tx: Transaction): string {
   const norm = (s: string) => s.normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase()
@@ -469,7 +531,7 @@ export function buildImportPreview(
           accountId,
           bankName: bank,
           sourceAccountKeys: [key],
-          displayName: `${bank} · ${extractAccountTail(key) || key.slice(-4)}`,
+          displayName: defaultAccountDisplayName(bank, key),
           accountType: 'bank',
           ownerType: 'self',
           active: true,
@@ -520,6 +582,7 @@ export function buildImportPreview(
       tx.fingerprint = transactionFingerprint(tx)
       rows.push({
         sourceId: record.sourceId,
+        sourceAccountKey: key,
         sourceRow: n,
         status: 'new',
         tx,
@@ -558,15 +621,9 @@ export async function attachAccountDigests(
   const aliases = new Map<string, string>()
   for (const row of preview.rows) {
     if (!row.tx || !row.account) continue
-    const key = String(
-      row.original['账户标识'] ??
-        row.account.sourceAccountKeys.find((key) => !key.startsWith('sha256:')) ??
-        '',
+    const key = normalizeAccountKey(
+      String(row.sourceAccountKey ?? row.original['账户标识'] ?? primaryAccountKey(row.account)),
     )
-      .normalize('NFKC')
-      .replace(/[\s·-]/g, '')
-      .replace(/＊/g, '*')
-      .toUpperCase()
     const aliasKey = `${normalizeBank(row.account.bankName)}:${key}`
     let digest = aliases.get(aliasKey)
     if (!digest) {
@@ -602,13 +659,18 @@ export async function attachAccountDigests(
     preview.rows.some((row) => row.tx?.accountId === account.accountId),
   )
   for (const account of preview.accounts) {
-    const suffix = account.sourceAccountKeys[0]?.slice(-4)
+    const primary = primaryAccountKey(account)
+    const suffix = extractAccountTail(primary)
+    const incomingIsFull = isFullAccountNumber(primary)
     if (
-      suffix &&
+      suffix.length >= 4 &&
       ledger.accounts.some(
         (existing) =>
           normalizeBank(existing.bankName) === normalizeBank(account.bankName) &&
-          existing.sourceAccountKeys.some((key) => !key.startsWith('sha256:') && key.endsWith(suffix)),
+          !(incomingIsFull && existing.sourceAccountKeys.some((key) => isFullAccountNumber(key))) &&
+          existing.sourceAccountKeys.some(
+            (key) => !key.startsWith('sha256:') && extractAccountTail(key) === suffix,
+          ),
       )
     )
       preview.headerWarnings.push(
