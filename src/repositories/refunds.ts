@@ -1,7 +1,7 @@
 import { doc, collection, query, where, getDocsFromServer, runTransaction } from 'firebase/firestore'
 import { initFirebase } from './cloud'
 import { emptyLedger } from '../fixtures/demo'
-import { buildRefundIndex, makeRefundAllocation } from '../domain/refunds'
+import { buildRefundIndex, makeRefundAllocation, REFUND_ALGORITHM_VERSION } from '../domain/refunds'
 import type { Annotation, Ledger, Link, RefundAllocation, Transaction } from '../domain/types'
 export type RefundChange = {
   refundTxId: string
@@ -123,7 +123,7 @@ export async function saveRefundChanges(uid: string, changes: RefundChange[], ow
               allocatedMinor: prior?.allocatedMinor ?? '0',
               currency: prior?.currency ?? refund?.currency ?? '',
               evidence: change.evidence.trim().slice(0, 300) || '用户撤销/否决',
-              algorithmVersion: 'v3.1',
+              algorithmVersion: REFUND_ALGORITHM_VERSION,
               status: change.status,
               revision: (current?.revision ?? 0) + 1,
               mode: 'manual',
@@ -139,7 +139,7 @@ export async function saveRefundChanges(uid: string, changes: RefundChange[], ow
                     a.refundTxId !== change.refundTxId &&
                     !next.has(a.refundTxId)
                   )
-                    next.set(a.refundTxId, { ...a, revision: 1, algorithmVersion: 'v3.1' })
+                    next.set(a.refundTxId, { ...a, revision: 1, algorithmVersion: REFUND_ALGORITHM_VERSION })
               }
           }
         }

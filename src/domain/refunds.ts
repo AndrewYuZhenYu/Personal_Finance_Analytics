@@ -1,17 +1,20 @@
 import Decimal from 'decimal.js'
 import { moneyDecimal } from './money'
-import { daysBetween, addDays } from './dates'
+import { addDays } from './dates'
+import { normalizeAccountKey } from './import'
 import { deriveTransactionFacts } from './transactionFacts'
 import { merchantIdentity } from '../vendor/finance_classification/classifier.mjs'
 import type { Annotation, Ledger, RefundAllocation, Transaction } from './types'
 
-export const REFUND_ALGORITHM_VERSION = 'v3.1'
+export const REFUND_ALGORITHM_VERSION = 'v3.2'
 export type RefundIssue = { refundTxId: string; purchaseTxId: string; message: string }
 export type RefundCandidate = {
   refund: Transaction
   purchases: Transaction[]
+  tier: 1 | 2 | 3
   confidence: 'high' | 'review' | 'ambiguous' | 'unmatched'
   evidence: string[]
+  candidateHints?: Record<string, string>
   totalCandidates: number
 }
 export type RefundIndex = {
@@ -227,31 +230,42 @@ export type RefundMatchCache = {
 export function createRefundMatchCache(): RefundMatchCache {
   return { revision: 0, pools: new Map(), refunds: new Map() }
 }
+function counterpartyAccountConsistent(purchase: Transaction, refund: Transaction): boolean {
+  const a = normalizeAccountKey(purchase.counterpartyIdentifier)
+  const b = normalizeAccountKey(refund.counterpartyIdentifier)
+  return !a || !b || a === b
+}
 export function buildRefundCandidates(
   ledger: Ledger,
   index: RefundIndex,
   incremental?: RefundMatchCache,
 ): RefundCandidate[] {
   const annotations = new Map(ledger.annotations.map((a) => [a.txId, a])),
-    groups = new Map<string, Transaction[]>(),
-    exact = new Map<string, Transaction[]>(),
+    merchantByCurrency = new Map<string, Transaction[]>(),
+    exactByAccountMerchant = new Map<string, Transaction[]>(),
+    exactByCurrencyAmount = new Map<string, Transaction[]>(),
     orders = new Map<string, Transaction[]>()
   const merchants = new Map(ledger.transactions.map((tx) => [tx.txId, refundMerchant(tx)]))
-  const groupKey = (tx: Transaction) => `${tx.accountId}|${tx.currency}|${merchants.get(tx.txId)}`
   for (const tx of ledger.transactions)
     if (
       moneyDecimal(tx.amount).lt(0) &&
       deriveTransactionFacts(tx, ledger.settings.ownerName, annotations.get(tx.txId)).included
     ) {
-      if (merchants.get(tx.txId)) {
-        const key = groupKey(tx),
-          list = groups.get(key) ?? []
-        list.push(tx)
-        groups.set(key, list)
-        const ek = `${key}|${new Decimal(tx.amount.minor).abs().toFixed(0)}`,
-          el = exact.get(ek) ?? []
-        el.push(tx)
-        exact.set(ek, el)
+      const absMinor = new Decimal(tx.amount.minor).abs().toFixed(0)
+      const amtKey = `${tx.currency}|${absMinor}`
+      const amtList = exactByCurrencyAmount.get(amtKey) ?? []
+      amtList.push(tx)
+      exactByCurrencyAmount.set(amtKey, amtList)
+      const merchant = merchants.get(tx.txId)
+      if (merchant) {
+        const cmKey = `${tx.currency}|${merchant}`
+        const cmList = merchantByCurrency.get(cmKey) ?? []
+        cmList.push(tx)
+        merchantByCurrency.set(cmKey, cmList)
+        const amKey = `${tx.accountId}|${tx.currency}|${merchant}|${absMinor}`
+        const amList = exactByAccountMerchant.get(amKey) ?? []
+        amList.push(tx)
+        exactByAccountMerchant.set(amKey, amList)
       }
       const order = purchaseOrder(tx)
       if (order) {
@@ -265,8 +279,9 @@ export function buildRefundCandidates(
     currentPoolKeys = new Set<string>(),
     txById = new Map(ledger.transactions.map((tx) => [tx.txId, tx]))
   for (const [prefix, map] of [
-    ['merchant', groups],
-    ['exact', exact],
+    ['merchant', merchantByCurrency],
+    ['exact', exactByAccountMerchant],
+    ['amount', exactByCurrencyAmount],
     ['order', orders],
   ] as const)
     for (const [key, list] of map) {
@@ -278,6 +293,7 @@ export function buildRefundCandidates(
           transactionFactSignature(tx),
           tx.summary,
           tx.counterpartyName,
+          tx.counterpartyIdentifier,
           tx.sourceRemark,
           index.byPurchase.get(tx.txId)?.toString() ?? '0',
         ]),
@@ -325,77 +341,158 @@ export function buildRefundCandidates(
         refund.transactionTime &&
         tx.transactionTime > refund.transactionTime
       )
+    const merchant = merchants.get(refund.txId)
     const orderList = order ? (orders.get(`${refund.currency}|${order}`) ?? []) : []
-    const ek = `${groupKey(refund)}|${refund.amount.minor}`,
-      exactList = exact.get(ek) ?? [],
-      fallback = groups.get(groupKey(refund)) ?? []
-    let source = orderList.length ? orderList : exactList,
-      first = lowerBound(source, addDays(refund.bookingDate, -90)),
-      last = lowerBound(source, addDays(refund.bookingDate, 1))
-    if (!source.length || first === last) {
-      source = fallback
-      first = lowerBound(source, addDays(refund.bookingDate, -90))
-      last = lowerBound(source, addDays(refund.bookingDate, 1))
-    }
-    if (
-      !orderList.length &&
-      source === exactList &&
-      last - first <= 64 &&
-      !source.slice(first, last).some(available)
-    ) {
-      source = fallback
-      first = lowerBound(source, addDays(refund.bookingDate, -90))
-      last = lowerBound(source, addDays(refund.bookingDate, 1))
-    }
+    const exactAccountList = merchant
+      ? (exactByAccountMerchant.get(`${refund.accountId}|${refund.currency}|${merchant}|${refund.amount.minor}`) ?? [])
+      : []
+    const merchantAllList = merchant ? (merchantByCurrency.get(`${refund.currency}|${merchant}`) ?? []) : []
+    const amountAllList = exactByCurrencyAmount.get(`${refund.currency}|${refund.amount.minor}`) ?? []
     const candidateSignature = JSON.stringify([
       transactionFactSignature(refund),
       refund.summary,
       refund.counterpartyName,
+      refund.counterpartyIdentifier,
       refund.sourceRemark,
-      poolVersions.get(source) ?? 0,
-      first,
-      last,
-      !!orderList.length,
+      poolVersions.get(orderList) ?? 0,
+      poolVersions.get(exactAccountList) ?? 0,
+      poolVersions.get(merchantAllList) ?? 0,
+      poolVersions.get(amountAllList) ?? 0,
     ])
     const cachedCandidate = incremental?.refunds.get(refund.txId)
     if (cachedCandidate?.signature === candidateSignature) {
-      result.push({ ...cachedCandidate.candidate, evidence: [...cachedCandidate.candidate.evidence] })
+      result.push({
+        ...cachedCandidate.candidate,
+        evidence: [...cachedCandidate.candidate.evidence],
+        candidateHints: cachedCandidate.candidate.candidateHints
+          ? { ...cachedCandidate.candidate.candidateHints }
+          : undefined,
+      })
       continue
     }
-    const dense = last - first > 64,
-      purchases = source.slice(first, Math.min(last, first + 64)).filter(available),
-      unique = purchases.length === 1 && !dense
-    const p = purchases[0],
-      sameDayKnown =
-        p && (p.bookingDate !== refund.bookingDate || !!(p.transactionTime && refund.transactionTime)),
-      full = p && new Decimal(p.amount.minor).abs().eq(refund.amount.minor)
-    const high = !!(
-      unique &&
-      p &&
-      sameDayKnown &&
-      daysBetween(p.bookingDate, refund.bookingDate) <= 30 &&
-      p.accountId === refund.accountId &&
-      (orderList.length || full)
-    )
-    const candidate: RefundCandidate = {
-      refund,
-      purchases: purchases.slice(0, 20),
-      confidence: high
-        ? 'high'
-        : purchases.length > 1 || dense
-          ? 'ambiguous'
-          : purchases.length
-            ? 'review'
-            : 'unmatched',
-      totalCandidates: dense ? last - first : purchases.length,
-      evidence: [
-        orderList.length ? '可信原订单字段匹配' : '明确退款词；同账户、币种和具体商户索引',
-        full ? '原额精确相等' : '部分/缺失原支付，需人工确认',
-        dense ? '候选密集，仅展示前20条，不能自动配对' : '同日时间未知、跨卡或超过30天时必须人工核对',
-      ],
+    const nextDay = addDays(refund.bookingDate, 1)
+    const window15Start = addDays(refund.bookingDate, -15)
+    // Explicit order-number match takes precedence when unique in same account.
+    const orderMatches = orderList.length
+      ? orderList
+          .slice(lowerBound(orderList, addDays(refund.bookingDate, -90)), lowerBound(orderList, nextDay))
+          .filter(available)
+      : []
+    let candidate: RefundCandidate | null = null
+    if (orderMatches.length === 1 && orderMatches[0]!.accountId === refund.accountId) {
+      const p = orderMatches[0]!
+      candidate = {
+        refund,
+        purchases: [p],
+        tier: 1,
+        confidence: 'high',
+        totalCandidates: 1,
+        candidateHints: { [p.txId]: '原订单号精确匹配' },
+        evidence: ['一级·原订单号锁定：含退款标识与可信原订单号，同账户唯一匹配'],
+      }
+    }
+    if (!candidate && exactAccountList.length) {
+      // Tier 1: same day, same account, same currency, exact amount, same counterparty (and account consistent), unique.
+      const dayStart = lowerBound(exactAccountList, refund.bookingDate)
+      const dayEnd = lowerBound(exactAccountList, nextDay)
+      const tier1Matches = exactAccountList
+        .slice(dayStart, dayEnd)
+        .filter((tx) => available(tx) && counterpartyAccountConsistent(tx, refund))
+      if (tier1Matches.length === 1) {
+        const p = tier1Matches[0]!
+        candidate = {
+          refund,
+          purchases: [p],
+          tier: 1,
+          confidence: 'high',
+          totalCandidates: 1,
+          candidateHints: { [p.txId]: '一级·同日同对手等额' },
+          evidence: ['一级·同日锁定：含退款标识，同账户同币种，同日金额与对手一致且唯一'],
+        }
+      } else if (tier1Matches.length === 0) {
+        // Tier 2: [T - 15, T], same account, same currency, exact amount, same counterparty, unique.
+        const winStart = lowerBound(exactAccountList, window15Start)
+        const winEnd = lowerBound(exactAccountList, nextDay)
+        const tier2Matches = exactAccountList
+          .slice(winStart, winEnd)
+          .filter((tx) => available(tx) && counterpartyAccountConsistent(tx, refund))
+        if (tier2Matches.length === 1) {
+          const p = tier2Matches[0]!
+          candidate = {
+            refund,
+            purchases: [p],
+            tier: 2,
+            confidence: 'high',
+            totalCandidates: 1,
+            candidateHints: { [p.txId]: '二级·前15天同对手等额' },
+            evidence: ['二级·15天内唯一锁定：含退款标识，同账户同币种，前15天内同对手等额出账唯一'],
+          }
+        }
+      }
+    }
+    if (!candidate) {
+      // Tier 3: manual review only.
+      // 1) Same counterparty, unlimited historical time (exact first, then partial).
+      const merchantHistory = merchantAllList
+        .slice(0, lowerBound(merchantAllList, nextDay))
+        .filter((tx) => available(tx) && counterpartyAccountConsistent(tx, refund))
+      const byRecent = (a: Transaction, b: Transaction) =>
+        b.bookingDate.localeCompare(a.bookingDate) || b.txId.localeCompare(a.txId)
+      const sameMerchantExact = merchantHistory
+        .filter((tx) => new Decimal(tx.amount.minor).abs().eq(refund.amount.minor))
+        .sort(byRecent)
+      const sameMerchantPartial = merchantHistory
+        .filter((tx) => new Decimal(tx.amount.minor).abs().gt(refund.amount.minor))
+        .sort(byRecent)
+      const seenIds = new Set(sameMerchantExact.map((tx) => tx.txId))
+      // 2) Any counterparty / any account within [T - 15, T] matching exact amount.
+      const anyCounterparty15d = amountAllList
+        .slice(lowerBound(amountAllList, window15Start), lowerBound(amountAllList, nextDay))
+        .filter((tx) => !seenIds.has(tx.txId) && available(tx))
+        .sort(byRecent)
+      for (const tx of anyCounterparty15d) seenIds.add(tx.txId)
+      const partialUnique = sameMerchantPartial.filter((tx) => !seenIds.has(tx.txId))
+      const combined = [...sameMerchantExact, ...anyCounterparty15d, ...partialUnique]
+      const hints: Record<string, string> = {}
+      for (const tx of sameMerchantExact) hints[tx.txId] = '同对手·历史等额'
+      for (const tx of anyCounterparty15d) hints[tx.txId] = '前15天·跨对手/跨卡等额'
+      for (const tx of partialUnique) hints[tx.txId] = '同对手·部分退款候选'
+      const exactTotal = sameMerchantExact.length + anyCounterparty15d.length
+      const evidence: string[] = []
+      if (sameMerchantExact.length > 1) {
+        evidence.push(`三级·人工复核：同对手存在 ${sameMerchantExact.length} 笔等额出账，无法自动锁定`)
+      } else {
+        const parts: string[] = []
+        if (sameMerchantExact.length) parts.push(`同对手历史等额 ${sameMerchantExact.length} 笔`)
+        if (anyCounterparty15d.length) parts.push(`前15天跨对手等额 ${anyCounterparty15d.length} 笔`)
+        if (partialUnique.length) parts.push(`同对手部分退款候选 ${partialUnique.length} 笔`)
+        evidence.push(
+          parts.length
+            ? `三级·人工复核：${parts.join('，')}；请核对后选择原支付，或标记为非退款`
+            : '三级·人工复核：未找到匹配出账；可人工搜索原支付，或标记为非退款（计入正常收入）',
+        )
+      }
+      candidate = {
+        refund,
+        purchases: combined.slice(0, 30),
+        tier: 3,
+        confidence:
+          sameMerchantExact.length > 1 || (sameMerchantExact.length === 0 && exactTotal > 1)
+            ? 'ambiguous'
+            : combined.length
+              ? 'review'
+              : 'unmatched',
+        totalCandidates: combined.length,
+        candidateHints: hints,
+        evidence,
+      }
     }
     incremental?.refunds.set(refund.txId, { signature: candidateSignature, candidate })
-    result.push({ ...candidate, evidence: [...candidate.evidence] })
+    result.push({
+      ...candidate,
+      evidence: [...candidate.evidence],
+      candidateHints: candidate.candidateHints ? { ...candidate.candidateHints } : undefined,
+    })
   }
   if (incremental) {
     const active = new Set(result.map((candidate) => candidate.refund.txId))
@@ -409,10 +506,41 @@ export function buildRefundCandidates(
     }
   for (const candidate of result)
     if (candidate.confidence === 'high' && (competitions.get(candidate.purchases[0]!.txId) ?? 0) > 1) {
+      candidate.tier = 3
       candidate.confidence = 'ambiguous'
       candidate.evidence.push('多笔退款竞争同一支付，请人工分配')
     }
   return result
+}
+export function autoRefundChanges(ledger: Ledger): {
+  refundTxId: string
+  purchaseTxId: string
+  status: 'confirmed'
+  evidence: string
+  mode: 'high-confidence'
+}[] {
+  const manuallyHandled = new Set(
+    (ledger.refundAllocations ?? [])
+      .filter((a) => a.status === 'revoked' || a.status === 'rejected')
+      .map((a) => a.refundTxId),
+  )
+  const index = buildRefundIndex(ledger)
+  const candidates = buildRefundCandidates(ledger, index)
+  return candidates
+    .filter(
+      (c) =>
+        c.confidence === 'high' &&
+        (c.tier === 1 || c.tier === 2) &&
+        c.purchases.length === 1 &&
+        !manuallyHandled.has(c.refund.txId),
+    )
+    .map((c) => ({
+      refundTxId: c.refund.txId,
+      purchaseTxId: c.purchases[0]!.txId,
+      status: 'confirmed' as const,
+      evidence: c.evidence.join('；').slice(0, 300),
+      mode: 'high-confidence' as const,
+    }))
 }
 const cache = new WeakMap<Ledger, { signature: string; index: RefundIndex; candidates: RefundCandidate[] }>()
 export function getRefundState(ledger: Ledger) {

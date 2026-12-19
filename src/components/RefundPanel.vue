@@ -27,8 +27,25 @@ watch(pages, (count) => {
   page.value = Math.min(page.value, count)
 })
 const confirmedPage = ref(1),
-  positivePage = ref(1)
-const confirmed = computed(() => store.refundState.index.valid.filter((a) => a.currency === currency.value))
+  positivePage = ref(1),
+  confirmedFilter = ref<'all' | 'high-confidence' | 'manual'>('all'),
+  confirmedSearch = ref('')
+const confirmed = computed(() =>
+  store.refundState.index.valid.filter((a) => {
+    if (a.currency !== currency.value) return false
+    if (confirmedFilter.value !== 'all' && a.mode !== confirmedFilter.value) return false
+    if (!confirmedSearch.value.trim()) return true
+    const q = confirmedSearch.value.trim().toLowerCase()
+    const hay = `${label(a.purchaseTxId)} ${label(a.refundTxId)} ${a.evidence} ${a.confirmedAt}`.toLowerCase()
+    return hay.includes(q)
+  }),
+)
+const autoConfirmedCount = computed(
+  () => store.refundState.index.valid.filter((a) => a.currency === currency.value && a.mode === 'high-confidence').length,
+)
+watch([confirmedFilter, confirmedSearch], () => {
+  confirmedPage.value = 1
+})
 
 const totals = computed(() => {
   const rows = store.analysisRows.filter((row) => row.tx.currency === currency.value)
@@ -138,7 +155,7 @@ function confirmHigh() {
       <button class="ghost" type="button" @click="store.retryRefundMatching">重试候选分析</button>
     </p>
     <p>
-      默认按原消费日期、原支付账户回溯，含截至当前已确认退款。候选不会自行抵扣；原始银行流水和余额不改。缺原单或不确定的退款保留待核对。
+      分层识别规则：<strong>一级（同日同账户同对手等额唯一）</strong>与<strong>二级（前15天内同账户同对手等额唯一）</strong>会在导入时自动冲销；<strong>三级</strong>按「同对手不限时间 + 前15天不限对手等额」打包供人工核对，也可标记为非退款（如商家返现）。所有冲销记录完整保留，可随时查询并手动撤销，原始银行流水与余额永不篡改。
     </p>
     <div class="button-row">
       <select v-model="currency" :disabled="store.refundBusy">
@@ -154,13 +171,13 @@ function confirmHigh() {
         :disabled="store.refundBusy"
         @click="confirmHigh"
       >
-        一键确认无竞争高可信候选
+        一键自动冲销（一级/二级）
       </button>
     </div>
     <p>
-      已抵扣 {{ formatAmount(totals.amount, currency, store.ledger.settings.privacy) }} · 全额退款
-      {{ totals.full }} 笔 · 部分退款 {{ totals.partial }} 笔 · 待核对退款
-      {{ formatAmount(totals.pending, currency, store.ledger.settings.privacy) }}（未抵扣，可能高估收入支出）
+      已抵扣 {{ formatAmount(totals.amount, currency, store.ledger.settings.privacy) }}（其中模型自动冲销
+      {{ autoConfirmedCount }} 笔）· 全额退款 {{ totals.full }} 笔 · 部分退款 {{ totals.partial }} 笔 · 待核对退款
+      {{ formatAmount(totals.pending, currency, store.ledger.settings.privacy) }}
     </p>
     <p v-if="message" class="notice" role="status">{{ message }}</p>
     <div
@@ -170,12 +187,19 @@ function confirmHigh() {
     >
       <strong>{{ label(candidate.refund.txId) }}</strong>
       <p>
+        <span class="status-pill">{{
+          candidate.tier === 1
+            ? '一级·同日锁定'
+            : candidate.tier === 2
+              ? '二级·15天内唯一'
+              : '三级·人工复核'
+        }}</span>
         {{
           {
-            high: '高可信候选（需确认）',
+            high: '高可信（可自动冲销）',
             review: '需人工核对',
-            ambiguous: '存在歧义，不能自动选择',
-            unmatched: '未找到原支付',
+            ambiguous: '存在多笔候选或竞争，请人工选择',
+            unmatched: '未找到匹配原支付',
           }[candidate.confidence]
         }}
         · 候选 {{ candidate.totalCandidates }} 笔
@@ -185,7 +209,8 @@ function confirmHigh() {
         <select v-model="selectedPurchase[candidate.refund.txId]" :disabled="store.refundBusy">
           <option value="">选择原支付</option>
           <option v-for="purchase in candidate.purchases" :key="purchase.txId" :value="purchase.txId">
-            {{ label(purchase.txId) }}
+            {{ candidate.candidateHints?.[purchase.txId] ? `[${candidate.candidateHints[purchase.txId]}] ` : ''
+            }}{{ label(purchase.txId) }}
           </option></select
         ><input
           v-model="evidence[candidate.refund.txId]"
@@ -212,10 +237,16 @@ function confirmHigh() {
           type="button"
           :disabled="store.refundBusy"
           @click="
-            save([{ refundTxId: candidate.refund.txId, status: 'rejected', evidence: '用户否决退款候选' }])
+            save([
+              {
+                refundTxId: candidate.refund.txId,
+                status: 'rejected',
+                evidence: '用户标记为非退款（计入正常收入）',
+              },
+            ])
           "
         >
-          否决此退款候选
+          标记为非退款（计入收入）
         </button>
       </div>
     </div>
@@ -273,10 +304,22 @@ function confirmHigh() {
         </button>
       </div>
     </details>
-    <h3>已冲销</h3>
+    <h3>已冲销记录（可查、可人工手动撤销）</h3>
+    <div class="button-row">
+      <select v-model="confirmedFilter" :disabled="store.refundBusy" aria-label="筛选冲销来源">
+        <option value="all">全部冲销记录</option>
+        <option value="high-confidence">仅看模型自动冲销</option>
+        <option value="manual">仅看人工确认</option>
+      </select>
+      <input
+        v-model="confirmedSearch"
+        placeholder="搜索已冲销的原消费、退款商户、日期或依据"
+        :disabled="store.refundBusy"
+      />
+    </div>
     <div class="pagination">
       <button type="button" :disabled="confirmedPage <= 1" @click="confirmedPage--">上一页</button
-      ><span>{{ confirmedPage }} / {{ Math.max(1, Math.ceil(confirmed.length / 50)) }}</span
+      ><span>{{ confirmedPage }} / {{ Math.max(1, Math.ceil(confirmed.length / 50)) }} · 共 {{ confirmed.length }} 笔</span
       ><button type="button" :disabled="confirmedPage * 50 >= confirmed.length" @click="confirmedPage++">下一页</button>
     </div>
     <div
@@ -284,11 +327,16 @@ function confirmHigh() {
       :key="allocation.refundTxId"
       class="setting-row"
     >
-      <span
-        >{{ label(allocation.purchaseTxId) }} ← {{ label(allocation.refundTxId) }}；{{
+      <span>
+        <span class="status-pill">{{ allocation.mode === 'high-confidence' ? '自动冲销' : '人工确认' }}</span>
+        {{ label(allocation.purchaseTxId) }} ← {{ label(allocation.refundTxId) }}；{{
           store.ledger.settings.privacy ? '••••' : allocation.evidence
-        }}</span
-      ><button
+        }}
+        <small>（{{ allocation.confirmedAt.slice(0, 10) }}）</small>
+      </span>
+      <button
+        class="ghost"
+        type="button"
         :disabled="store.refundBusy"
         @click="
           save([
@@ -296,12 +344,12 @@ function confirmHigh() {
               refundTxId: allocation.refundTxId,
               purchaseTxId: allocation.purchaseTxId,
               status: 'revoked',
-              evidence: '用户撤销退款抵扣',
+              evidence: '用户手动撤销退款冲销',
             },
           ])
         "
       >
-        撤销抵扣
+        手动撤销冲销
       </button>
     </div>
     <details v-if="store.ledger.links.some((link) => link.type === 'refund' && link.status === 'confirmed')">
@@ -314,6 +362,8 @@ function confirmHigh() {
       >
         {{ link.txIds.map(label).join(' ↔ ')
         }}<button
+          class="ghost"
+          type="button"
           :disabled="store.refundBusy"
           @click="store.removeLink(link.linkId).catch((error) => (message = error.message))"
         >
@@ -326,6 +376,8 @@ function confirmHigh() {
       {{ issue.message }} · {{ issue.refundTxId
       }}<button
         v-if="!issue.refundTxId.includes(',')"
+        class="ghost"
+        type="button"
         :disabled="store.refundBusy"
         @click="
           save([
@@ -342,12 +394,13 @@ function confirmHigh() {
       </button>
     </div>
     <details>
-      <summary>已撤销/否决记录</summary>
+      <summary>已标记非退款 / 已手动撤销记录</summary>
       <div
         v-for="allocation in (store.ledger.refundAllocations ?? []).filter((a) => a.status !== 'confirmed')"
         :key="allocation.refundTxId"
       >
-        {{ label(allocation.refundTxId) }} · {{ allocation.status === 'rejected' ? '已否决' : '已撤销' }}
+        {{ label(allocation.refundTxId) }} ·
+        {{ allocation.status === 'rejected' ? '已标记为非退款（计入正常收入）' : '已手动撤销冲销' }}
         <button
           class="ghost"
           type="button"
@@ -363,7 +416,7 @@ function confirmHigh() {
             ])
           "
         >
-          重新核对
+          恢复待核对
         </button>
       </div>
     </details>

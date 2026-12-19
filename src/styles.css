@@ -459,7 +459,10 @@ label textarea {
 .file-button,
 .pagination button,
 .button-row > button:not([class]),
-.setting-row > button:not([class]) {
+.setting-row > button:not([class]),
+.drawer-body > button:not([class]),
+.account-card > button:not([class]),
+.notice > button:not([class]) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -483,7 +486,10 @@ label textarea {
 .file-button,
 .pagination button,
 .button-row > button:not([class]),
-.setting-row > button:not([class]) {
+.setting-row > button:not([class]),
+.drawer-body > button:not([class]),
+.account-card > button:not([class]),
+.notice > button:not([class]) {
   background: var(--card);
   border: 1px solid var(--line);
   color: var(--text);
@@ -492,7 +498,10 @@ label textarea {
 .file-button:hover,
 .pagination button:hover:not(:disabled),
 .button-row > button:not([class]):hover:not(:disabled),
-.setting-row > button:not([class]):hover:not(:disabled) {
+.setting-row > button:not([class]):hover:not(:disabled),
+.drawer-body > button:not([class]):hover:not(:disabled),
+.account-card > button:not([class]):hover:not(:disabled),
+.notice > button:not([class]):hover:not(:disabled) {
   border-color: var(--data);
   color: var(--data);
   background: color-mix(in srgb, var(--soft-blue) 45%, var(--card));
@@ -985,14 +994,45 @@ label textarea {
 }
 .account-card {
   margin-bottom: 0;
+  display: flex;
+  flex-direction: column;
+}
+.account-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.account-card-head .eyebrow {
+  margin-bottom: 0;
 }
 .account-card strong {
   font-size: 23px;
   display: block;
-  margin: 16px 0;
+  margin: 14px 0 10px;
 }
 .account-card p {
   font-size: 11px;
+  margin-bottom: 14px;
+}
+.account-card-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: auto;
+  margin-bottom: 10px;
+}
+.account-card-controls input {
+  flex: 1 1 130px;
+  min-width: 0;
+}
+.account-card-controls select {
+  flex: 0 1 auto;
+  min-width: 96px;
+}
+.account-card-action {
+  align-self: flex-start;
 }
 .status-pill {
   font-size: 10px;
@@ -1465,6 +1505,9 @@ label textarea {
 }
 .drawer-body > label {
   margin: 14px 0;
+}
+.drawer-action {
+  margin: 4px 0 12px;
 }
 .drawer-body > label input,
 .drawer-body > label select,

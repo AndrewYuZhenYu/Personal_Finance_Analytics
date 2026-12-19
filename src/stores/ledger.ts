@@ -1,8 +1,10 @@
 import {
+  autoRefundChanges,
   buildAnalysisRows,
   buildRefundIndex,
   getRefundState,
   makeRefundAllocation,
+  REFUND_ALGORITHM_VERSION,
   type RefundCandidate,
 } from '../domain/refunds'
 import type { RefundChange } from '../repositories/refunds'
@@ -484,6 +486,21 @@ export const useLedgerStore = defineStore('ledger', () => {
       try {
         if (mode.value === 'cloud' && cloudUid.value === uid) {
           const refreshed = await loadCloud(uid)
+          const autoChanges = autoRefundChanges(refreshed)
+          if (autoChanges.length) {
+            try {
+              const { saveRefundChanges } = await import('../repositories/refunds')
+              const autoResult = await saveRefundChanges(uid, autoChanges, refreshed.settings.ownerName)
+              refreshed.refundAllocations = autoResult.allocations
+              refreshed.links = autoResult.links
+              const importResult = lastImportResult.value as ImportResult | null
+              if (autoResult.applied.length && importResult) {
+                importResult.message += `；已自动冲销一/二级退款 ${autoResult.applied.length} 笔（可在退款核对查看或撤销）`
+              }
+            } catch {
+              // Auto-refund is best-effort; pending refunds remain visible in RefundPanel.
+            }
+          }
           if (mode.value === 'cloud' && cloudUid.value === uid) await enterCloud(uid, refreshed, true)
         }
       } catch (error) {
@@ -571,18 +588,37 @@ export const useLedgerStore = defineStore('ledger', () => {
         next.settings.ownerName,
       ),
     )
-    next.batches = next.batches.filter((batch) => batch.batchId !== batchId)
-    next.batches.push({
-      batchId,
-      fileHash: preview.fileHash,
-      status: 'complete',
-      count: next.transactions.filter((tx) => tx.batchIds[0] === batchId).length,
-      duplicateCount: preview.rows.filter((r) => r.status === 'duplicate').length,
-      suspectedCount: preview.rows.filter((r) => r.status === 'suspected').length,
-      skippedCount: preview.rows.filter((r) => r.decision === 'skip' && r.status !== 'duplicate').length,
-      createdAt: new Date().toISOString(),
-      schemaVersion: SCHEMA_VERSION,
-    })
+      next.batches = next.batches.filter((batch) => batch.batchId !== batchId)
+      next.batches.push({
+        batchId,
+        fileHash: preview.fileHash,
+        status: 'complete',
+        count: next.transactions.filter((tx) => tx.batchIds[0] === batchId).length,
+        duplicateCount: preview.rows.filter((r) => r.status === 'duplicate').length,
+        suspectedCount: preview.rows.filter((r) => r.status === 'suspected').length,
+        skippedCount: preview.rows.filter((r) => r.decision === 'skip' && r.status !== 'duplicate').length,
+        createdAt: new Date().toISOString(),
+        schemaVersion: SCHEMA_VERSION,
+      })
+      const autoChanges = autoRefundChanges(next)
+      let autoCleared = 0
+      if (autoChanges.length) {
+        next.refundAllocations ??= []
+        const byRefundId = new Map(next.refundAllocations.map((a) => [a.refundTxId, a]))
+        const txMap = new Map(next.transactions.map((tx) => [tx.txId, tx]))
+        for (const change of autoChanges) {
+          const purchase = txMap.get(change.purchaseTxId)
+          const refund = txMap.get(change.refundTxId)
+          if (!purchase || !refund) continue
+          const old = byRefundId.get(refund.txId)
+          byRefundId.set(refund.txId, {
+            ...makeRefundAllocation(purchase, refund, change.evidence, (old?.revision ?? 0) + 1),
+            mode: 'high-confidence',
+          })
+          autoCleared++
+        }
+        next.refundAllocations = [...byRefundId.values()]
+      }
       await setLedger(next)
       lastImportResult.value = {
         status: 'success',
@@ -590,7 +626,9 @@ export const useLedgerStore = defineStore('ledger', () => {
         duplicate: duplicates.length + sourceDuplicates,
         skipped: preview.rows.filter((row) => row.decision === 'skip' && row.status !== 'duplicate').length,
         error: preview.rows.filter((row) => row.status === 'error').length,
-        message: '本次实际入库结果',
+        message: autoCleared
+          ? `本次实际入库结果（已自动冲销一/二级退款 ${autoCleared} 笔，可在退款核对查看或撤销）`
+          : '本次实际入库结果',
       }
       return addedRows.length
     } finally {
@@ -967,7 +1005,7 @@ export const useLedgerStore = defineStore('ledger', () => {
             allocatedMinor: prior?.allocatedMinor ?? '0',
             currency: prior?.currency ?? refund?.currency ?? '',
             evidence: change.evidence,
-            algorithmVersion: 'v3.1',
+            algorithmVersion: REFUND_ALGORITHM_VERSION,
             status: change.status,
             revision: (old?.revision ?? 0) + 1,
             mode: 'manual',

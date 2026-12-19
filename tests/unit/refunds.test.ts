@@ -3,6 +3,7 @@ import { emptyLedger } from '../../src/fixtures/demo'
 import { parseMoney, moneyDecimal } from '../../src/domain/money'
 import { aggregate } from '../../src/domain/analytics'
 import {
+  autoRefundChanges,
   createRefundMatchCache,
   buildRefundCandidates,
   buildAnalysisRows,
@@ -322,6 +323,61 @@ describe('v3 增量索引与银行唯一号', () => {
     ledger.transactions.pop()
     expect(candidates()[0]!.confidence).toBe('high')
     expect(candidates()).toEqual(buildRefundCandidates(ledger, buildRefundIndex(ledger)))
+  })
+  it('三层退款识别：一级同日锁定、二级前15天唯一锁定、三级宽范围复核与撤销不复发', () => {
+    // Tier 1: same day, same account, same merchant & counterpartyIdentifier, exact amount, unique
+    const t1Ledger = refundFixture(['-25', '25'])
+    t1Ledger.transactions[0]!.bookingDate = '2026-11-22'
+    t1Ledger.transactions[0]!.transactionTime = '07:23:47'
+    t1Ledger.transactions[0]!.counterpartyName = '广州市动景计算机科技有限公司'
+    t1Ledger.transactions[0]!.counterpartyIdentifier = '20888117221183840156'
+    t1Ledger.transactions[1]!.bookingDate = '2026-11-22'
+    t1Ledger.transactions[1]!.transactionTime = '20:02:09'
+    t1Ledger.transactions[1]!.counterpartyName = '广州市动景计算机科技有限公司'
+    t1Ledger.transactions[1]!.counterpartyIdentifier = '20888117221183840156'
+    t1Ledger.transactions[1]!.summary = '退款'
+    const t1Cand = getRefundState(t1Ledger).candidates[0]!
+    expect(t1Cand.tier).toBe(1)
+    expect(t1Cand.confidence).toBe('high')
+    expect(autoRefundChanges(t1Ledger)).toHaveLength(1)
+
+    // Tier 2: within [T - 15, T] (e.g. 11-22 purchase, 11-23 refund), unique
+    t1Ledger.transactions[1]!.bookingDate = '2026-11-23'
+    const t2Cand = getRefundState(t1Ledger).candidates[0]!
+    expect(t2Cand.tier).toBe(2)
+    expect(t2Cand.confidence).toBe('high')
+    expect(autoRefundChanges(t1Ledger)).toHaveLength(1)
+
+    // Manually revoked refund must NOT be auto-cleared again
+    t1Ledger.refundAllocations = [
+      {
+        ...makeRefundAllocation(t1Ledger.transactions[0]!, t1Ledger.transactions[1]!, '用户手动撤销'),
+        status: 'revoked',
+      },
+    ]
+    expect(autoRefundChanges(t1Ledger)).toHaveLength(0)
+
+    // Tier 3: >15 days same merchant (unlimited history) + within 15 days different merchant same amount
+    const t3Ledger = refundFixture(['-25', '25'])
+    t3Ledger.transactions[0]!.bookingDate = '2026-10-01' // > 15 days before 2026-11-23
+    t3Ledger.transactions[0]!.counterpartyName = '广州市动景计算机科技有限公司'
+    t3Ledger.transactions[1]!.bookingDate = '2026-11-23'
+    t3Ledger.transactions[1]!.counterpartyName = '广州市动景计算机科技有限公司'
+    t3Ledger.transactions[1]!.summary = '退款'
+    t3Ledger.transactions.push({
+      ...t3Ledger.transactions[0]!,
+      txId: 't-other-merchant',
+      bookingDate: '2026-11-20', // within 15 days, different merchant, same amount
+      counterpartyName: '第三方代收商户',
+      accountId: 'B',
+    })
+    const t3Cand = getRefundState(t3Ledger).candidates[0]!
+    expect(t3Cand.tier).toBe(3)
+    expect(t3Cand.confidence).not.toBe('high')
+    expect(t3Cand.purchases.map((p) => p.txId)).toEqual(['t0', 't-other-merchant'])
+    expect(t3Cand.candidateHints?.['t0']).toContain('同对手')
+    expect(t3Cand.candidateHints?.['t-other-merchant']).toContain('前15天')
+    expect(autoRefundChanges(t3Ledger)).toHaveLength(0)
   })
   it('明确唯一参考号可跨摘要匹配，但日期/金额冲突不认作重复', () => {
     const ledger = refundFixture()

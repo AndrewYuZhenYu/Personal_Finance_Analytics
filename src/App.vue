@@ -1840,7 +1840,10 @@ function openDrillTransaction(tx: Transaction) {
               :key="balance.account.accountId"
               class="panel account-card"
             >
-              <span class="eyebrow">{{ balance.account.bankName }}</span>
+              <div class="account-card-head">
+                <span class="eyebrow">{{ balance.account.bankName }}</span>
+                <span class="status-pill">{{ balance.account.active ? '使用中' : '已停用' }}</span>
+              </div>
               <h3>{{ balance.account.displayName }}</h3>
               <strong>{{ balance.value ? amount(balance.value) : '余额不确定' }}</strong>
               <p>
@@ -1850,35 +1853,37 @@ function openDrillTransaction(tx: Transaction) {
                     : '没有余额记录'
                 }}
               </p>
-              <span class="status-pill">{{ balance.account.active ? '使用中' : '已停用' }}</span>
-              <input
-                :value="balance.account.displayName"
-                :disabled="actionSaving[balance.account.accountId]"
-                aria-label="账户别名"
-                @change="
-                  saveAction(balance.account.accountId, () =>
-                    store.updateAccount(balance.account.accountId, {
-                      displayName: ($event.target as HTMLInputElement).value,
-                    }),
-                  )
-                "
-              />
-              <select
-                :value="balance.account.ownerType"
-                :disabled="actionSaving[balance.account.accountId]"
-                aria-label="账户归属"
-                @change="
-                  saveAction(balance.account.accountId, () =>
-                    store.updateAccount(balance.account.accountId, {
-                      ownerType: ($event.target as HTMLSelectElement).value as 'self' | 'other',
-                    }),
-                  )
-                "
-              >
-                <option value="self">本人账户</option>
-                <option value="other">他人账户</option>
-              </select>
+              <div class="account-card-controls">
+                <input
+                  :value="balance.account.displayName"
+                  :disabled="actionSaving[balance.account.accountId]"
+                  aria-label="账户别名"
+                  @change="
+                    saveAction(balance.account.accountId, () =>
+                      store.updateAccount(balance.account.accountId, {
+                        displayName: ($event.target as HTMLInputElement).value,
+                      }),
+                    )
+                  "
+                />
+                <select
+                  :value="balance.account.ownerType"
+                  :disabled="actionSaving[balance.account.accountId]"
+                  aria-label="账户归属"
+                  @change="
+                    saveAction(balance.account.accountId, () =>
+                      store.updateAccount(balance.account.accountId, {
+                        ownerType: ($event.target as HTMLSelectElement).value as 'self' | 'other',
+                      }),
+                    )
+                  "
+                >
+                  <option value="self">本人账户</option>
+                  <option value="other">他人账户</option>
+                </select>
+              </div>
               <button
+                class="ghost account-card-action"
                 type="button"
                 :disabled="actionSaving[balance.account.accountId]"
                 @click="
@@ -2916,6 +2921,7 @@ function openDrillTransaction(tx: Transaction) {
           </p>
           <button
             v-else-if="drawerTx.counterpartyName.trim()"
+            class="ghost wide drawer-action"
             type="button"
             :disabled="store.ownerIdentitySaving || txSaving"
             @click="identifyMerchantAsOwner(drawerTx.counterpartyName)"
