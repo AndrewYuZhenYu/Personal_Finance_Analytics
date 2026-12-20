@@ -5,6 +5,7 @@ export function finish(files: unknown[][], report: Report, inputCount: number, e
 export function normalizeOwnAccount(value: string): string
 export function maskAgrees(mask: string, full: string): boolean
 export function accountCandidates(text: string): [number, string][]
+export function accountCandidatesFromRows(rows: { y: number; text: string; glyphs: { x0: number; y0: number; x1: number; y1: number; c: string }[] }[]): [number, string][]
 export function resolveAccount(candidates: [number, string][], manual?: string): [string, string]
 export function accountReportValue(account: string): string
 export function extractGeometry(pages: unknown[], name: string, options?: { bank?: string; account?: string; currency?: string; aliases?: Record<string, string[]> }, report?: Report): Promise<{ rows: unknown[]; stats: Report['files'][number] }>

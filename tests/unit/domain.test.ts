@@ -19,6 +19,7 @@ import {
 } from '../../src/domain/import'
 import {
   accountCandidates,
+  accountCandidatesFromRows,
   accountReportValue,
   maskAgrees,
   normalizeOwnAccount,
@@ -387,6 +388,34 @@ describe('Excel 合同与去重', () => {
     )
     expect(resolveAccount(candidates)).toEqual(['622908323242017598', 'detected'])
     expect(accountReportValue('622908323242017598')).toBe('尾号7598')
+    // 平安银行多列双语居中布局（卡号/账号与数值不在同一视觉基线）
+    const makeRow = (y: number, parts: [number, string][]) => {
+      const glyphs = parts.flatMap(([startX, text]) =>
+        [...text].map((c, idx) => ({ x0: startX + idx * 5, y0: y - 4, x1: startX + idx * 5 + 4.5, y1: y + 4, c })),
+      )
+      return { y, glyphs, text: parts.map(([, text]) => text).join(' ') }
+    }
+    const pinganMeta = [
+      makeRow(158, [
+        [44, '户名：'],
+        [230, '卡号/账号：'],
+        [430, '存款类型：'],
+      ]),
+      makeRow(163, [
+        [120, '余震宇'],
+        [295, '6230580220003625059'],
+        [490, '活期'],
+      ]),
+      makeRow(170, [
+        [44, 'Account Name:'],
+        [230, 'A/C No:'],
+        [430, 'Deposit Type:'],
+      ]),
+    ]
+    expect(resolveAccount(accountCandidatesFromRows(pinganMeta))).toEqual([
+      '6230580220003625059',
+      'detected',
+    ])
   })
   it('按银行和唯一尾号自动复用已有账户，拒绝同银行尾号冲突', () => {
     const { ledger } = sample()

@@ -347,7 +347,8 @@ export const BANKS = [
     "平安银行",
     [
       "平安银行",
-      "Ping An Bank"
+      "Ping An Bank",
+      "Pingan Bank"
     ]
   ],
   [
