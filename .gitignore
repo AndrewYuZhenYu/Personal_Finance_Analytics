@@ -57,3 +57,4 @@ credentials/
 *credential*
 *backup*.json
 *备份*.json
+/scripts/bank_pdf_to_xlsx.py
