@@ -40,7 +40,7 @@ export const transactionFactSignature = (tx: Transaction) =>
     tx.amount.minor,
     tx.amount.scale,
   ])
-const refundWords = /退款|退货款|快捷退|退款入账|冲正入账|撤销入账|\brefund\b/i
+const refundWords = /退款|退货|快捷退|退款入账|冲正入账|撤销入账|\brefund\b/i
 const originalOrder = (tx: Transaction) =>
   /(?:原订单(?:号|编号)|原交易(?:流水号|号))\s*[:：]?\s*([a-z0-9_-]{4,80})/i
     .exec(`${tx.summary} ${tx.sourceRemark}`)?.[1]
